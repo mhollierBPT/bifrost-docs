@@ -5,6 +5,8 @@
  * reader's typography and dark mode. This runs on already-sanitized markup and
  * only removes presentation; text, links, tables, images and structure stay.
  */
+import { cleanInlineStyle } from "./html-fidelity";
+
 export type ReaderHeading = { id: string; level: number; text: string };
 
 const DROP_STYLE = /^(font|font-family|font-size|font-weight|font-style|line-height|color|letter-spacing|word-spacing|text-indent|margin.*|padding.*|mso-.*|-webkit-.*|tab-stops|text-autospace|background(-color)?|white-space|orphans|widows|text-decoration-color)$/i;
@@ -74,12 +76,19 @@ function slug(text: string) {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "section";
 }
 
+/** BPT: keep authored inline styles (native documents), minus unsafe declarations. */
+function keepSafeStyle(element: HTMLElement) {
+  const style = cleanInlineStyle(element.getAttribute("style"));
+  if (style) element.setAttribute("style", style);
+  else element.removeAttribute("style");
+}
+
 /** Clean `root` in place and return the headings it contains, with stable ids assigned. */
-export function normalizeDocumentHtml(root: DocumentFragment | HTMLElement, title = ""): ReaderHeading[] {
+export function normalizeDocumentHtml(root: DocumentFragment | HTMLElement, title = "", options: { keepAuthoredStyles?: boolean } = {}): ReaderHeading[] {
   const doc = root.ownerDocument ?? document;
   root.querySelectorAll("font").forEach(unwrap);
   root.querySelectorAll("o\\:p").forEach(unwrap);
-  root.querySelectorAll<HTMLElement>("[style]").forEach(cleanStyle);
+  root.querySelectorAll<HTMLElement>("[style]").forEach(options.keepAuthoredStyles ? keepSafeStyle : cleanStyle);
   root.querySelectorAll("[face],[size],[color]").forEach(element => { if (element.tagName !== "HR") { element.removeAttribute("face"); element.removeAttribute("size"); element.removeAttribute("color"); } });
   root.querySelectorAll("[bgcolor]").forEach(element => { if (/^(#fff(fff)?|white)$/i.test(element.getAttribute("bgcolor") ?? "")) element.removeAttribute("bgcolor"); });
   root.querySelectorAll("[class^='Mso'],[class*=' Mso']").forEach(element => element.removeAttribute("class"));

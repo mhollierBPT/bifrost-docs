@@ -1,0 +1,20 @@
+/* BPT: Code View surface for RichEditor. Uses the app's existing tokens. */
+.html-source-view { display: grid; min-height: 220px; border-top: 1px solid var(--bf-line); background: var(--bf-cool); }
+.html-source-view__input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 420px;
+  max-height: 70vh;
+  resize: vertical;
+  padding: 14px 16px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--bf-ink);
+  font: 12.5px/1.6 var(--bf-font-mono);
+  tab-size: 2;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.html-source-view__input:focus-visible { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--bf-primary) 45%, transparent); }
+.rich-source-notice { margin: 0; padding: 8px 12px; border-top: 1px solid var(--bf-line); color: var(--bf-ink); font-size: 12.5px; background: color-mix(in srgb, var(--bf-primary) 8%, transparent); }

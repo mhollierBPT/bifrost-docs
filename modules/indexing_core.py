@@ -8,6 +8,7 @@ material rejects the entire row rather than attempting to redact it.
 
 from __future__ import annotations
 
+import html
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -47,15 +48,68 @@ _SENSITIVE_KEY_FRAGMENTS = (
     "token",
     "totp",
 )
+# Credential formats that are secret wherever they appear.
 _SENSITIVE_CONTENT = re.compile(
     r"(?:"
-    r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
-    r"|\b(?:api[ _-]?key|client[ _-]?secret|password|refresh[ _-]?token|"
-    r"access[ _-]?token|totp(?:[ _-]?secret)?)\s*(?::|=|is)\s*\S{6,}"
+    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----"
     r"|\b(?:authorization\s*:\s*bearer|bearer)\s+[A-Za-z0-9._~+/-]{12,}"
+    r"|\bAKIA[0-9A-Z]{16}\b"  # AWS access key ID
+    r"|\bgh[pousr]_[A-Za-z0-9]{36,}\b"  # GitHub tokens
+    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"  # Slack tokens
+    r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"  # JWT
+    r"|\bAccountKey=[A-Za-z0-9+/=]{40,}"  # Azure storage connection string
     r")",
     re.IGNORECASE,
 )
+# A credential label followed by a value: "password: …", "api_key = …", "the password is …".
+# BPT: the value must look like a secret (see _looks_like_secret), so ordinary
+# documentation such as "The password is stored in Keeper" or "TOTP is required"
+# can be saved and indexed, while "Password: Welcome123" is still caught.
+_SECRET_LABEL = re.compile(
+    r"(?<![A-Za-z])(?:api[ _-]?key|client[ _-]?secret|password|refresh[ _-]?token|"
+    r"access[ _-]?token|totp(?:[ _-]?secret)?)\s*(?P<sep>:|=|\bis\b)\s*[\"'`]?(?P<value>[^\s\"'`<>]+)",
+    re.IGNORECASE,
+)
+_CMDLET = re.compile(r"[A-Z][A-Za-z]*-[A-Z][A-Za-z]+")
+_BLOCK_TAGS = re.compile(
+    r"</?(?:p|div|br|li|ul|ol|tr|td|th|table|thead|tbody|h[1-6]|pre|blockquote|aside|section|article|hr|figure|figcaption)\b[^>]*>",
+    re.IGNORECASE,
+)
+
+
+def html_to_text(value: Any) -> str:
+    """Plain-text projection of stored document HTML (plain text is returned trimmed).
+
+    Used for secret checks and for the knowledge index, so markup and inline
+    styles neither hide a value nor fill the embeddings.
+    """
+    text = str(value or "")
+    if not re.search(r"<[A-Za-z!/]", text):
+        return text.strip()
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
+    text = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", " ", text, flags=re.DOTALL | re.IGNORECASE)
+    text = _BLOCK_TAGS.sub("\n", text)
+    text = re.sub(r"<[^>]*>", " ", text)
+    text = html.unescape(text).replace(" ", " ")
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r" *\n *", "\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _looks_like_secret(value: str, separator: str) -> bool:
+    candidate = value.rstrip(".,;:!?)]}")
+    if len(candidate) < 6:
+        return False
+    if candidate[0] in "$%{[(#@&*":
+        return False  # variables, placeholders, references
+    if _CMDLET.fullmatch(candidate) or re.match(r"https?://", candidate, re.IGNORECASE):
+        return False  # a PowerShell cmdlet or a location, not a value
+    has_digit = any(character.isdigit() for character in candidate)
+    has_symbol = any(not character.isalnum() for character in candidate)
+    if separator.casefold() == "is":
+        # Prose: "the password is stored in Keeper" must pass.
+        return has_digit or has_symbol or len(candidate) >= 20
+    return has_digit or has_symbol or len(candidate) >= 12
 
 
 @dataclass(frozen=True)
@@ -77,8 +131,11 @@ class IndexDecision:
 
 
 def contains_secret_like_text(value: Any) -> bool:
-    """Return whether plain text has a credential-shaped value."""
-    return bool(_SENSITIVE_CONTENT.search(str(value or "")))
+    """Return whether text or document HTML has a credential-shaped value."""
+    text = html_to_text(value)
+    if _SENSITIVE_CONTENT.search(text):
+        return True
+    return any(_looks_like_secret(match["value"], match["sep"]) for match in _SECRET_LABEL.finditer(text))
 
 
 def document_key(organization_id: str, document_id: str) -> str:
@@ -183,7 +240,10 @@ def project_document(
     if _contains_sensitive_data(data):
         return IndexDecision(None, "sensitive_data")
 
-    content = str(data.get("content") or "").strip()
+    # BPT: index the text, not the markup. Styled HTML is mostly CSS, and the
+    # projection is never longer than the stored content (capped at 500,000,
+    # the knowledge API's own limit).
+    content = html_to_text(data.get("content"))
     if not content:
         return IndexDecision(None, "missing_content")
     title = str(data.get("name") or "Untitled document").strip() or "Untitled document"

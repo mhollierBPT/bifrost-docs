@@ -1,0 +1,1440 @@
+From 61815f2c829dfbfb4c9e4cb4b751cf072bc26e16 Mon Sep 17 00:00:00 2001
+From: Michael Hollier <mhollier@bastionpoint.com>
+Date: Tue, 15 Dec 2026 12:43:20 -0500
+Subject: [PATCH] BPT: editor Code View, authored HTML styles, 500,000 content
+ cap
+
+Prepared for mhollierBPT/bifrost-docs' sync patch set (local, not pushed).
+
+Editor and reader
+- Code View toggle in RichEditor, modelled on the HaloPSA KB editor:
+  formatted HTML source in a text area, other formatting disabled while
+  it is open, DOMPurify plus an inline-style filter before content reaches
+  the editor or the form, and a notice when markup is removed or adjusted.
+- Inline styles survive the TipTap schema (html-fidelity.ts): style on
+  blocks, tables, cells, code blocks and spans, a styled <div> container,
+  and block backgrounds no longer re-read as text highlights. Paste keeps
+  upstream's behaviour (no stored Word typography; highlights stay marks).
+- cleanInlineStyle drops url() and other resource functions, script-like
+  CSS, fixed/absolute/sticky positioning, and declarations using CSS
+  escapes or comments.
+- Reader keeps authored styles for native documents (source_system
+  bifrost), filtered the same way; imported documents are cleaned as before.
+- Plain-text bodies open as paragraphs and Mermaid code blocks instead of
+  one collapsed paragraph; HTML Mermaid code blocks render as diagrams.
+
+Content size and safety
+- Content cap 30,000 -> 500,000 characters (document_mutations, authoring),
+  the knowledge API's own limit; the editor warns before saving more
+  (src/lib/content-limits.ts; tests keep app and server equal).
+- Knowledge index stores a plain-text projection of the document, not the
+  HTML, so styles do not fill the embeddings.
+- Secret-like detection reads the text projection and requires the value
+  after "password/api key/token ... :|=|is" to look like a secret, so
+  "The password is stored in Keeper" or "TOTP is required" save while
+  "Password: Welcome123" is still refused. Adds well-known key formats
+  (AWS, GitHub, Slack, JWT, Azure storage keys, more private key headers).
+- Staff agent: refuses to replace the content of a document longer than
+  the 60,000 characters it can read, instead of writing a truncated copy.
+
+Upstream: proposed in https://github.com/gobifrost/bifrost-docs/issues/9 (gobifrost/bifrost-docs#9).
+When upstream absorbs a part of this, drop that part from the patch (see BPT-FORK.md).
+---
+ apps/bifrost-docs/src/App.tsx                 |   2 +-
+ .../src/components/HtmlSourceView.css         |  20 ++
+ .../src/components/HtmlSourceView.tsx         |  37 +++
+ .../src/components/RichContent.tsx            |   9 +-
+ .../components/RichEditor.codeview.test.tsx   | 229 ++++++++++++++++++
+ .../src/components/RichEditor.tsx             |  80 +++++-
+ .../src/lib/content-limits.test.ts            |  16 ++
+ apps/bifrost-docs/src/lib/content-limits.ts   |  13 +
+ apps/bifrost-docs/src/lib/document-html.ts    |  13 +-
+ apps/bifrost-docs/src/lib/html-fidelity.ts    | 128 ++++++++++
+ apps/bifrost-docs/src/lib/html-mermaid.ts     |  43 ++++
+ apps/bifrost-docs/src/lib/html-source.test.ts |  94 +++++++
+ apps/bifrost-docs/src/lib/html-source.ts      | 155 ++++++++++++
+ functions/agent_tools.py                      |   8 +
+ functions/authoring.py                        |   2 +-
+ functions/document_mutations.py               |   2 +-
+ modules/indexing_core.py                      |  72 +++++-
+ tests/test_bpt_content_limits.py              | 154 ++++++++++++
+ 18 files changed, 1053 insertions(+), 24 deletions(-)
+ create mode 100644 apps/bifrost-docs/src/components/HtmlSourceView.css
+ create mode 100644 apps/bifrost-docs/src/components/HtmlSourceView.tsx
+ create mode 100644 apps/bifrost-docs/src/components/RichEditor.codeview.test.tsx
+ create mode 100644 apps/bifrost-docs/src/lib/content-limits.test.ts
+ create mode 100644 apps/bifrost-docs/src/lib/content-limits.ts
+ create mode 100644 apps/bifrost-docs/src/lib/html-fidelity.ts
+ create mode 100644 apps/bifrost-docs/src/lib/html-mermaid.ts
+ create mode 100644 apps/bifrost-docs/src/lib/html-source.test.ts
+ create mode 100644 apps/bifrost-docs/src/lib/html-source.ts
+ create mode 100644 tests/test_bpt_content_limits.py
+
+diff --git a/apps/bifrost-docs/src/App.tsx b/apps/bifrost-docs/src/App.tsx
+index 360121d..3e508ce 100644
+--- a/apps/bifrost-docs/src/App.tsx
++++ b/apps/bifrost-docs/src/App.tsx
+@@ -1149,7 +1149,7 @@ function ResourceDetail({ kind, isAdmin, canWrite }: { kind: CatalogKind; isAdmi
+     </div></>}
+     details={<DocumentDetails row={record.row} />}
+     notices={<>{isNativeDraft && !mayPublish && <div className="wiki-doc__notice"><BfAlert tone="info" title="Publishing requires Bifrost Docs Editor access">An Editor or Administrator can publish this draft.</BfAlert></div>}{actionError && <div className="wiki-doc__notice"><BfAlert tone="danger" title="Document action failed">{actionError}</BfAlert></div>}</>}
+-    body={!documentContent ? <p className="muted">This document has no content yet.</p> : looksLikeHtml(documentContent) ? <RichContent key={`${viewerId}:${record.row.id}`} html={documentContent} title={documentName} organizationId={parentOrganizationId} onHeadings={setOutline} /> : <DocumentBody content={documentContent} />}
++    body={!documentContent ? <p className="muted">This document has no content yet.</p> : looksLikeHtml(documentContent) ? <RichContent key={`${viewerId}:${record.row.id}`} html={documentContent} title={documentName} organizationId={parentOrganizationId} onHeadings={setOutline} keepAuthoredStyles={!imported} /> : <DocumentBody content={documentContent} />}
+     outline={outline}
+     supporting={<><Attachments presentation="panel" record={record.row} parentType="documents" canAttach canManage={canWrite} isAdmin={isAdmin} /><RelatedItems presentation="panel" parentId={record.row.id} parentOrganizationId={parentOrganizationId} sourceType="documents" canManage={canManageRecord} /></>}
+   /> : null;
+diff --git a/apps/bifrost-docs/src/components/HtmlSourceView.css b/apps/bifrost-docs/src/components/HtmlSourceView.css
+new file mode 100644
+index 0000000..4d9dfd1
+--- /dev/null
++++ b/apps/bifrost-docs/src/components/HtmlSourceView.css
+@@ -0,0 +1,20 @@
++/* BPT: Code View surface for RichEditor. Uses the app's existing tokens. */
++.html-source-view { display: grid; min-height: 220px; border-top: 1px solid var(--bf-line); background: var(--bf-cool); }
++.html-source-view__input {
++  box-sizing: border-box;
++  width: 100%;
++  min-height: 420px;
++  max-height: 70vh;
++  resize: vertical;
++  padding: 14px 16px;
++  border: 0;
++  outline: 0;
++  background: transparent;
++  color: var(--bf-ink);
++  font: 12.5px/1.6 var(--bf-font-mono);
++  tab-size: 2;
++  white-space: pre-wrap;
++  overflow-wrap: anywhere;
++}
++.html-source-view__input:focus-visible { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--bf-primary) 45%, transparent); }
++.rich-source-notice { margin: 0; padding: 8px 12px; border-top: 1px solid var(--bf-line); color: var(--bf-ink); font-size: 12.5px; background: color-mix(in srgb, var(--bf-primary) 8%, transparent); }
+diff --git a/apps/bifrost-docs/src/components/HtmlSourceView.tsx b/apps/bifrost-docs/src/components/HtmlSourceView.tsx
+new file mode 100644
+index 0000000..fa026f3
+--- /dev/null
++++ b/apps/bifrost-docs/src/components/HtmlSourceView.tsx
+@@ -0,0 +1,37 @@
++import { useEffect, useRef } from "react";
++import "./HtmlSourceView.css";
++
++/**
++ * BPT: the editor's Code View surface. A plain, monospace text area (as in the
++ * HaloPSA knowledge-base editor) so long articles stay fast to edit and copy.
++ */
++export function HtmlSourceView({ value, onChange, labelledBy }: { value: string; onChange: (value: string) => void; labelledBy?: string }) {
++  const area = useRef<HTMLTextAreaElement>(null);
++  useEffect(() => { area.current?.focus({ preventScroll: true }); }, []);
++  return (
++    <div className="html-source-view">
++      <textarea
++        ref={area}
++        className="html-source-view__input"
++        aria-label="HTML source"
++        aria-describedby={labelledBy}
++        spellCheck={false}
++        autoCapitalize="off"
++        autoCorrect="off"
++        wrap="soft"
++        value={value}
++        onChange={(event) => onChange(event.target.value)}
++        onKeyDown={(event) => {
++          // Tab indents inside the source instead of leaving the field; Shift+Tab still moves focus.
++          if (event.key !== "Tab" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
++          event.preventDefault();
++          const target = event.currentTarget;
++          const { selectionStart, selectionEnd } = target;
++          const next = `${target.value.slice(0, selectionStart)}  ${target.value.slice(selectionEnd)}`;
++          onChange(next);
++          requestAnimationFrame(() => { target.selectionStart = target.selectionEnd = selectionStart + 2; });
++        }}
++      />
++    </div>
++  );
++}
+diff --git a/apps/bifrost-docs/src/components/RichContent.tsx b/apps/bifrost-docs/src/components/RichContent.tsx
+index 3e20923..b6ae15b 100644
+--- a/apps/bifrost-docs/src/components/RichContent.tsx
++++ b/apps/bifrost-docs/src/components/RichContent.tsx
+@@ -4,6 +4,7 @@ import { Loader2 } from "lucide-react";
+ import { tables } from "@/lib/data";
+ import { normalizeDocumentHtml, type ReaderHeading } from "@/lib/document-html";
+ import { renderVideoEmbeds } from "@/lib/video-embed";
++import { renderMermaidBlocks } from "@/lib/html-mermaid";
+ import { splitDocumentContent, type DocumentHeading } from "@/lib/document-content";
+ 
+ /*
+@@ -44,7 +45,7 @@ export function MermaidDiagram({ source }: { source: string }) {
+ export function DocumentBody({ content }: { content: string }) {
+   return <div className="document-body">{splitDocumentContent(content).map((block, index) => block.kind === "mermaid" ? <MermaidDiagram key={`${index}-${block.value}`} source={block.value} /> : <span key={`${index}-${block.value}`} className="document-text">{block.value}</span>)}</div>;
+ }
+-export function RichContent({ html, organizationId, title = "", onHeadings }: { html: string; headings?: DocumentHeading[]; organizationId: string; title?: string; onHeadings?: (headings: ReaderHeading[]) => void }) {
++export function RichContent({ html, organizationId, title = "", onHeadings, keepAuthoredStyles = false }: { html: string; headings?: DocumentHeading[]; organizationId: string; title?: string; onHeadings?: (headings: ReaderHeading[]) => void; keepAuthoredStyles?: boolean }) {
+   const headingsCallback = useRef(onHeadings);
+   headingsCallback.current = onHeadings;
+   const [state, setState] = useState<{ clean: string; ready: boolean }>({ clean: "", ready: false });
+@@ -80,12 +81,12 @@ export function RichContent({ html, organizationId, title = "", onHeadings }: {
+         table.replaceWith(scroller);
+         scroller.append(table);
+       });
+-      const outline = normalizeDocumentHtml(template.content, title);
++      const outline = normalizeDocumentHtml(template.content, title, { keepAuthoredStyles });
+       headingsCallback.current?.(outline);
+       setState({ clean: template.innerHTML, ready: true });
+     }).catch(() => { if (active) setState({ clean: "", ready: true }); });
+     return () => { active = false; };
+-  }, [html, title]);
++  }, [html, title, keepAuthoredStyles]);
+   useEffect(() => {
+     const root = ref.current;
+     if (!root) return;
+@@ -118,6 +119,8 @@ export function RichContent({ html, organizationId, title = "", onHeadings }: {
+       urls.forEach((url) => URL.revokeObjectURL(url));
+     };
+   }, [state.clean, organizationId]);
++  // BPT: Mermaid code blocks in HTML documents render as diagrams.
++  useEffect(() => (ref.current ? renderMermaidBlocks(ref.current) : undefined), [state.clean]);
+   if (!state.ready) return <div className="route-state" role="status"><Loader2 className="spin" />Preparing document…</div>;
+   if (!state.clean) return <p className="muted">Document content could not be prepared.</p>;
+   return <div ref={ref} className="document-body rich-content" dangerouslySetInnerHTML={{ __html: state.clean }} />;
+diff --git a/apps/bifrost-docs/src/components/RichEditor.codeview.test.tsx b/apps/bifrost-docs/src/components/RichEditor.codeview.test.tsx
+new file mode 100644
+index 0000000..5f3b28a
+--- /dev/null
++++ b/apps/bifrost-docs/src/components/RichEditor.codeview.test.tsx
+@@ -0,0 +1,229 @@
++import "@testing-library/jest-dom/vitest";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { useState } from "react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { RichEditor } from "./RichEditor";
++import { RichContent } from "./RichContent";
++import { sameMarkup } from "@/lib/html-source";
++
++const mocks = vi.hoisted(() => ({ get: vi.fn(), download: vi.fn(), render: vi.fn() }));
++vi.mock("bifrost", () => ({ tables: { get: mocks.get }, files: { download: mocks.download } }));
++vi.mock("mermaid", () => ({ default: { initialize: vi.fn(), render: mocks.render } }));
++
++if (!Range.prototype.getClientRects) {
++  Object.defineProperties(Range.prototype, {
++    getClientRects: { configurable: true, value: () => [] },
++    getBoundingClientRect: { configurable: true, value: () => new DOMRect() },
++  });
++}
++
++/** A synthetic article in the Bastionpoint KB house style (banner, metadata table, pill, styled heading, dark code). */
++const HOUSE_STYLE = [
++  '<div style="background:#1f3a5f;color:#ffffff;padding:18px 24px;border-radius:6px">',
++  '<p style="margin:0;font-size:12px;color:#bcd0e8">BASTIONPOINT TECHNOLOGY · SAMPLE KB</p>',
++  '<h2 style="margin:6px 0 4px;color:#ffffff">Sample article</h2></div>',
++  '<table style="border-collapse:collapse;width:100%"><tbody><tr>',
++  '<td style="border:1px solid #d9e2ec;padding:7px 12px;background:#f5f7fa">Status</td>',
++  '<td style="border:1px solid #d9e2ec;padding:7px 12px"><span style="background:#e3f4ea;border:1px solid #b5dfc4;border-radius:3px;padding:1px 6px">Validated</span> In production.</td>',
++  "</tr></tbody></table>",
++  '<h2 style="color:#1f3a5f;border-bottom:2px solid #2b6cb0">1. Prerequisites</h2>',
++  '<pre style="background:#1e293b;color:#e2e8f0;padding:12px"><code>Get-Service -Name IAS</code></pre>',
++].join("");
++
++type EditorElement = HTMLElement & { editor: { getHTML(): string; commands: { setContent(html: string): boolean } } };
++const editorOf = () => document.querySelector(".ProseMirror") as EditorElement;
++
++function Harness({ initial, onChange }: { initial: string; onChange?: (html: string) => void }) {
++  const [value, setValue] = useState(initial);
++  return <RichEditor label="Content" value={value} onChange={(html) => { setValue(html); onChange?.(html); }} />;
++}
++
++async function openCodeView() {
++  fireEvent.click(await screen.findByRole("button", { name: "Code view" }));
++  return await screen.findByRole("textbox", { name: "HTML source" }) as HTMLTextAreaElement;
++}
++
++describe("RichEditor Code View (BPT)", () => {
++  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
++  beforeEach(() => { mocks.get.mockReset(); mocks.download.mockReset(); mocks.render.mockReset(); });
++
++  it("shows formatted source and disables formatting until it is closed, as in the Halo editor", async () => {
++    render(<Harness initial='<p>Hello <strong>world</strong></p><table><tbody><tr><td><p>A</p></td></tr></tbody></table>' />);
++    const source = await openCodeView();
++    expect(source.value).toContain("<p>Hello <strong>world</strong></p>");
++    expect(source.value).toMatch(/\n {6}<td>\n {8}<p>A<\/p>/);
++    expect(screen.getByRole("button", { name: "Code view" })).toHaveAttribute("aria-pressed", "true");
++    expect(screen.getByRole("button", { name: "Bold" })).toBeDisabled();
++    expect(screen.getByRole("button", { name: "Insert table" })).toBeDisabled();
++    expect(editorOf().closest("[hidden]")).not.toBeNull();
++
++    fireEvent.click(screen.getByRole("button", { name: "Code view" }));
++    expect(screen.queryByRole("textbox", { name: "HTML source" })).toBeNull();
++    expect(screen.getByRole("button", { name: "Bold" })).toBeEnabled();
++    expect(editorOf().closest("[hidden]")).toBeNull();
++  });
++
++  it("keeps house-style inline styles through the editor schema", async () => {
++    render(<Harness initial={HOUSE_STYLE} />);
++    await screen.findByRole("toolbar", { name: "Formatting" });
++    const html = editorOf().editor.getHTML();
++    expect(html).toMatch(/<div style="background: rgb\(31, 58, 95\); color: rgb\(255, 255, 255\); padding: 18px 24px; border-radius: 6px;?">/);
++    expect(html).toMatch(/<td style="[^"]*background: rgb\(245, 247, 250\)/);
++    // Upstream's ColoredText adds data-text-color to every styled span (empty when no color is set).
++    expect(html).toMatch(/<span style="[^"]*border-radius: 3px[^"]*"[^>]*>Validated<\/span>/);
++    expect(html).toMatch(/<pre style="[^"]*background: rgb\(30, 41, 59\)/);
++    expect(html).not.toContain("<mark"); // backgrounds stay on their element, not repainted as text highlights
++    expect(sameMarkup(HOUSE_STYLE, html)).toBe(true);
++  });
++
++  it("is stable when the editor reads its own output again", async () => {
++    render(<Harness initial={HOUSE_STYLE} />);
++    await screen.findByRole("toolbar", { name: "Formatting" });
++    const first = editorOf().editor.getHTML();
++    editorOf().editor.commands.setContent(first);
++    expect(editorOf().editor.getHTML()).toBe(first);
++  });
++
++  it("applies edited source when Code View closes and keeps the form value current while it is open", async () => {
++    const onChange = vi.fn();
++    render(<Harness initial="<p>Before</p>" onChange={onChange} />);
++    const source = await openCodeView();
++    fireEvent.change(source, { target: { value: '<div style="padding:8px;background:#f5f7fa">\n  <p>After</p>\n</div>' } });
++    // Saving now would store the sanitized source.
++    expect(onChange.mock.lastCall?.[0]).toContain('<div style="padding: 8px; background: #f5f7fa">');
++    fireEvent.click(screen.getByRole("button", { name: "Code view" }));
++    await waitFor(() => expect(editorOf().editor.getHTML()).toMatch(/<div style="padding: 8px; background: rgb\(245, 247, 250\);?"><p>After<\/p><\/div>/));
++    expect(onChange.mock.lastCall?.[0]).toBe(editorOf().editor.getHTML());
++    expect(screen.queryByRole("status")).toBeNull();
++  });
++
++  it("does not mark the document changed when Code View is opened and closed without edits", async () => {
++    const onChange = vi.fn();
++    render(<Harness initial={HOUSE_STYLE} onChange={onChange} />);
++    await openCodeView();
++    fireEvent.click(screen.getByRole("button", { name: "Code view" }));
++    expect(onChange).not.toHaveBeenCalled();
++    expect(screen.queryByRole("status")).toBeNull();
++  });
++
++  it("removes unsafe markup typed in Code View and says so", async () => {
++    const onChange = vi.fn();
++    render(<Harness initial="<p>x</p>" onChange={onChange} />);
++    const source = await openCodeView();
++    fireEvent.change(source, { target: { value: [
++      "<p>Safe</p>", "<script>alert(1)</script>", '<p><img src="x.png" onerror="alert(1)"></p>',
++      '<p><a href="javascript:alert(1)">link</a></p>', '<p style="position:fixed;background:url(https://t.example/x)">overlay</p>',
++    ].join("\n") } });
++    fireEvent.click(screen.getByRole("button", { name: "Code view" }));
++    const saved = onChange.mock.lastCall?.[0] as string;
++    expect(saved).toContain("Safe");
++    expect(saved).not.toMatch(/<script|onerror|javascript:|position|url\(/i);
++    expect(await screen.findByRole("status")).toHaveTextContent("Unsafe markup was removed");
++  });
++
++  it("warns when the visual editor cannot keep typed markup", async () => {
++    render(<Harness initial="<p>x</p>" />);
++    const source = await openCodeView();
++    fireEvent.change(source, { target: { value: '<p class="lead">Lead paragraph</p>' } });
++    fireEvent.click(screen.getByRole("button", { name: "Code view" }));
++    expect(await screen.findByRole("status")).toHaveTextContent("isn't supported by the visual editor");
++    expect(editorOf().editor.getHTML()).toContain("Lead paragraph");
++  });
++
++  it("keeps upstream SOP formatting through an edited Code View round trip", async () => {
++    const sop = [
++      '<ul data-type="taskList"><li data-type="taskItem" data-checked="true"><p>Done step</p></li></ul>',
++      '<aside data-callout="note"><p>Callout text</p></aside>',
++      '<p><mark data-color="#ffeb80" style="background-color: #ffeb80">Highlighted</mark> and <span style="color: #dc4646" data-text-color="#dc4646">red</span></p>',
++      '<p><a data-video-embed="" href="https://youtu.be/dQw4w9WgXcQ">Training video</a></p>',
++    ].join("");
++    render(<Harness initial={sop} />);
++    await screen.findByRole("toolbar", { name: "Formatting" });
++    const before = editorOf().editor.getHTML();
++    const source = await openCodeView();
++    fireEvent.change(source, { target: { value: `${source.value}\n<p>Added in Code View</p>` } });
++    fireEvent.click(screen.getByRole("button", { name: "Code view" }));
++    const after = editorOf().editor.getHTML();
++    // Upstream's Color extension reads the colour through CSSOM, so it is stored as rgb().
++    for (const marker of ['data-type="taskList"', 'data-checked="true"', "<aside data-callout", "<mark", 'data-text-color="rgb(220, 70, 70)"', "data-video-embed"]) {
++      expect(after).toContain(marker);
++    }
++    expect(after).toContain("Added in Code View");
++    expect(sameMarkup(before.replace(/(<p><\/p>)?$/, "<p>Added in Code View</p>"), after)).toBe(true);
++    expect(screen.queryByRole("status")).toBeNull();
++  });
++
++  it("pastes Word HTML exactly as upstream does: no stored typography, highlights stay marks", async () => {
++    vi.stubGlobal("ClipboardEvent", class extends Event { clipboardData: unknown = null; });
++    render(<Harness initial="<p></p>" />);
++    await screen.findByRole("toolbar", { name: "Formatting" });
++    const view = (editorOf().editor as unknown as { view: { pasteHTML(html: string): void } }).view;
++    view.pasteHTML('<div class="WordSection1" style="mso-element:para-border-div"><p class="MsoNormal" style="margin:0in;font-family:Calibri,sans-serif;font-size:11pt">Word <span style="background:yellow">highlighted</span> <span style="color:#C00000">red</span></p></div>');
++    const html = editorOf().editor.getHTML();
++    expect(html).not.toMatch(/font-family|margin|font-size|<div/);
++    expect(html).toContain('<mark data-color="yellow"');
++    expect(html).toContain('data-text-color="#C00000"');
++    // Styles from loaded content are still kept after a paste.
++    await Promise.resolve();
++    editorOf().editor.commands.setContent('<div style="padding: 4px"><p>Loaded</p></div>');
++    expect(editorOf().editor.getHTML()).toContain('<div style="padding: 4px');
++  });
++
++  it("warns when a document is over the 500,000-character limit, and not before", async () => {
++    const { rerender } = render(<RichEditor label="Content" value={`<p>${"x".repeat(1_000)}</p>`} onChange={vi.fn()} />);
++    await screen.findByRole("toolbar", { name: "Formatting" });
++    expect(screen.queryByRole("alert")).toBeNull();
++    rerender(<RichEditor label="Content" value={`<p>${"x".repeat(500_001)}</p>`} onChange={vi.fn()} />);
++    expect(await screen.findByRole("alert")).toHaveTextContent("the limit is 500,000");
++  });
++
++  it("shows stored attachment references in the source, never local previews", async () => {
++    mocks.get.mockResolvedValue({ id: "att-1", data: { organization_id: "org-1", storage_path: "org-1/a.png", storage_location: "docs-attachments" } });
++    mocks.download.mockResolvedValue(new Blob(["png"], { type: "image/png" }));
++    const original = URL.createObjectURL;
++    Object.defineProperty(URL, "createObjectURL", { configurable: true, value: vi.fn(() => "blob:preview-1") });
++    try {
++      render(<RichEditor label="Content" organizationId="org-1" value='<p>Step</p><img src="bifrost-attachment:att-1" alt="Step 1">' onChange={vi.fn()} />);
++      await waitFor(() => expect(document.querySelector(".ProseMirror img")?.getAttribute("src")).toBe("blob:preview-1"));
++      const source = await openCodeView();
++      expect(source.value).toContain('src="bifrost-attachment:att-1"');
++      expect(source.value).not.toMatch(/blob:|about:blank/);
++    } finally {
++      Object.defineProperty(URL, "createObjectURL", { configurable: true, value: original });
++    }
++  });
++});
++
++describe("RichContent with authored styles (BPT)", () => {
++  afterEach(cleanup);
++  beforeEach(() => { mocks.render.mockReset(); });
++
++  it("keeps authored styles for native documents and still cleans imported ones", async () => {
++    const { container, unmount } = render(<RichContent html={HOUSE_STYLE} organizationId="org-1" keepAuthoredStyles />);
++    await waitFor(() => expect(container.querySelector(".rich-content")).not.toBeNull());
++    const banner = container.querySelector(".rich-content > div") as HTMLElement;
++    expect(banner.getAttribute("style")).toContain("background: #1f3a5f");
++    expect(banner.getAttribute("style")).toContain("padding: 18px 24px");
++    expect(container.querySelector("pre")?.getAttribute("style")).toContain("background: #1e293b");
++    unmount();
++
++    const imported = render(<RichContent html={HOUSE_STYLE} organizationId="org-1" />);
++    await waitFor(() => expect(imported.container.querySelector(".rich-content")).not.toBeNull());
++    expect(imported.container.querySelector(".rich-content > div")?.getAttribute("style") ?? "").not.toContain("background");
++  });
++
++  it("filters unsafe declarations even when authored styles are kept", async () => {
++    const { container } = render(<RichContent html={'<p style="position:fixed;inset:0;background:url(https://t.example/x);color:#1f3a5f">x</p>'} organizationId="org-1" keepAuthoredStyles />);
++    await waitFor(() => expect(container.querySelector(".rich-content")).not.toBeNull());
++    expect(container.querySelector(".rich-content p")?.getAttribute("style")).toBe("inset: 0; color: #1f3a5f");
++  });
++
++  it("renders Mermaid code blocks in HTML documents as diagrams", async () => {
++    mocks.render.mockResolvedValue({ svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>A</text><script>alert(1)</script></svg>' });
++    const { container } = render(<RichContent html={'<p>Flow</p><pre><code class="language-mermaid">graph TD; A--&gt;B</code></pre>'} organizationId="org-1" />);
++    await waitFor(() => expect(container.querySelector(".mermaid-diagram svg")).not.toBeNull());
++    expect(mocks.render.mock.lastCall?.[1]).toBe("graph TD; A-->B");
++    expect(container.querySelector(".mermaid-diagram script")).toBeNull();
++    expect(container.querySelector("pre")).toBeNull();
++  });
++});
+diff --git a/apps/bifrost-docs/src/components/RichEditor.tsx b/apps/bifrost-docs/src/components/RichEditor.tsx
+index bec8780..fe5f855 100644
+--- a/apps/bifrost-docs/src/components/RichEditor.tsx
++++ b/apps/bifrost-docs/src/components/RichEditor.tsx
+@@ -12,9 +12,15 @@ import { sopFormatting } from "@/lib/sop-formatting";
+ import StarterKit from "@tiptap/starter-kit";
+ import { files } from "bifrost";
+ import { tables } from "@/lib/data";
++import { htmlFidelityExtensions } from "@/lib/html-fidelity";
++import { formatHtmlSource, plainTextToHtml, sameMarkup, sanitizeSourceHtml, type HtmlPurifier } from "@/lib/html-source";
++import { looksLikeHtml } from "@/lib/document-content";
++import { contentLimitMessage } from "@/lib/content-limits";
++import { HtmlSourceView } from "./HtmlSourceView";
+ import {
+   Bold,
+   Code,
++  CodeXml,
+   Columns3,
+   Heading1,
+   Heading2,
+@@ -58,7 +64,9 @@ function managedImageReferences(html: string) {
+   return references;
+ }
+ 
+-function editorHtmlForManagedImages(html: string, previews: Map<string, string>) {
++function editorHtmlForManagedImages(source: string, previews: Map<string, string>) {
++  // BPT: plain-text bodies become paragraphs and Mermaid blocks instead of one collapsed paragraph.
++  const html = source && !looksLikeHtml(source) ? plainTextToHtml(source) : source;
+   return html.replace(MANAGED_IMAGE_ATTRIBUTE, (_match, quote: string, reference: string) => {
+     const preview = previews.get(reference) ?? imagePlaceholder(reference);
+     previews.set(reference, preview);
+@@ -141,7 +149,7 @@ function ToolButton({
+   );
+ }
+ 
+-function Toolbar({ editor, onImageUpload, imageBusy, imageError, onInsertFile }: { editor: Editor; onImageUpload?: (file: File) => Promise<string>; imageBusy: boolean; imageError: string; onInsertFile: (file: File) => void }) {
++function Toolbar({ editor, onImageUpload, imageBusy, imageError, onInsertFile, sourceMode = false, onToggleSource }: { editor: Editor; onImageUpload?: (file: File) => Promise<string>; imageBusy: boolean; imageError: string; onInsertFile: (file: File) => void; sourceMode?: boolean; onToggleSource?: () => void }) {
+   const toolbar = useRef<HTMLDivElement>(null);
+   const [capacity, setCapacity] = useState(() => window.matchMedia?.("(max-width: 640px)").matches ? 5 : Infinity);
+   function pickImage() {
+@@ -217,8 +225,9 @@ function Toolbar({ editor, onImageUpload, imageBusy, imageError, onInsertFile }:
+       const menu = (color?.offsetWidth || 80) + gap;
+       // Full size includes group dividers. Reserve both menu triggers
+       // when overflowing, including room for the slightly wider label.
+-      const full = commandCount * slot + dividerCount * (9 + gap) + menu;
+-      setCapacity(width >= full ? Infinity : Math.max(0, Math.floor((width - 2 * menu - 8) / slot)));
++      // BPT: one extra slot for the always-visible Code View toggle.
++      const full = (commandCount + 1) * slot + dividerCount * (9 + gap) + menu;
++      setCapacity(width >= full ? Infinity : Math.max(0, Math.floor((width - 2 * menu - slot - 8) / slot)));
+     };
+     const observer = new ResizeObserver(update);
+     observer.observe(bar);
+@@ -238,15 +247,15 @@ function Toolbar({ editor, onImageUpload, imageBusy, imageError, onInsertFile }:
+     <div ref={toolbar} className="rich-toolbar" role="toolbar" aria-label="Formatting">
+       {visible.map(command => <Fragment key={command.label}>
+         {!compact && command.separatorBefore && <span className="rich-toolbar-separator" aria-hidden="true" />}
+-        <ToolButton editor={editor} label={command.label} icon={command.icon} active={command.active} disabled={command.disabled} onRun={command.run} />
++        <ToolButton editor={editor} label={command.label} icon={command.icon} active={!sourceMode && command.active} disabled={sourceMode || command.disabled} onRun={command.run} />
+       </Fragment>)}
+-      <BfActionMenu label="Text color" triggerLabel="Color" items={[
++      <BfActionMenu disabled={sourceMode} label="Text color" triggerLabel="Color" items={[
+         { label: "Default", value: "" }, { label: "Red", value: "#dc4646" },
+         { label: "Blue", value: "#3478cf" }, { label: "Green", value: "#178455" },
+         { label: "Purple", value: "#9654ce" }, { label: "Orange", value: "#bc6218" },
+       ].map(item => ({ ...item, icon: <span aria-hidden="true" style={{ color: item.value || "inherit" }}>●</span> }))}
+         onSelect={value => value ? editor.chain().focus().setColor(value).run() : editor.chain().focus().unsetColor().run()} />
+-      {compact && <BfActionMenu label="More formatting" triggerLabel="More" items={advanced.map(command => ({ value: command.label, label: command.label, icon: <command.icon size={16} />, disabled: command.disabled, separatorBefore: command.separatorBefore }))}
++      {compact && <BfActionMenu disabled={sourceMode} label="More formatting" triggerLabel="More" items={advanced.map(command => ({ value: command.label, label: command.label, icon: <command.icon size={16} />, disabled: command.disabled, separatorBefore: command.separatorBefore }))}
+         onSelect={value => {
+           const command = advanced.find(item => item.label === value);
+           if (!command) return;
+@@ -254,6 +263,11 @@ function Toolbar({ editor, onImageUpload, imageBusy, imageError, onInsertFile }:
+           if (value === "Insert image") command.run();
+           else requestAnimationFrame(() => { if (!editor.isDestroyed) command.run(); });
+         }} />}
++      {onToggleSource && <>
++        {!compact && <span className="rich-toolbar-separator" aria-hidden="true" />}
++        {/* BPT: Code View, as in the HaloPSA editor; the only active control while the source is shown. */}
++        <ToolButton editor={editor} label="Code view" icon={CodeXml} active={sourceMode} disabled={!sourceMode && imageBusy} onRun={onToggleSource} />
++      </>}
+     </div>
+     {videoError && <p className="rich-image-error" role="alert">{videoError}</p>}
+     {imageError && <p className="rich-image-error" role="alert">{imageError}</p>}
+@@ -289,6 +303,14 @@ export function RichEditor({
+   const activeUploadCount = useRef(0);
+   const [imageError, setImageError] = useState("");
+   const [imageBusy, setImageBusy] = useState(false);
++  // BPT Code View: the source text, the text shown on entry (to skip no-op toggles), and a notice after leaving.
++  const [sourceMode, setSourceMode] = useState(false);
++  const [source, setSource] = useState("");
++  const [sourceNotice, setSourceNotice] = useState("");
++  const sourceEntry = useRef("");
++  const sourceModeRef = useRef(false);
++  const purifier = useRef<HtmlPurifier | null>(null);
++  sourceModeRef.current = sourceMode;
+   useEffect(() => { onImageBusyChange?.(imageBusy); }, [imageBusy, onImageBusyChange]);
+   uploadRef.current = onImageUpload;
+   const beginImageUpload = () => {
+@@ -390,6 +412,7 @@ export function RichEditor({
+       extensions: [
+         StarterKit.configure({ link: false, heading: { levels: [1, 2, 3, 4] } }),
+         ...sopFormatting,
++        ...htmlFidelityExtensions,
+         VideoEmbed,
+         TiptapLink.configure({ openOnClick: false }),
+         Image.configure({ inline: false }),
+@@ -434,7 +457,8 @@ export function RichEditor({
+       for (const reference of [...previewMap.current.keys()]) releasePreview(reference);
+       previousOrganizationId.current = organizationId;
+     }
+-    if (serializedManagedImageHtml(editor.getHTML(), previewMap.current, transientPasteSources.current) !== value && !editor.isFocused) {
++    // BPT: while Code View is open the text area owns the content; it is applied when Code View closes.
++    if (!sourceModeRef.current && serializedManagedImageHtml(editor.getHTML(), previewMap.current, transientPasteSources.current) !== value && !editor.isFocused) {
+       suppressUpdate.current = true;
+       editor.commands.setContent(editorHtmlForManagedImages(value, previewMap.current), { emitUpdate: false });
+       suppressUpdate.current = false;
+@@ -521,13 +545,49 @@ export function RichEditor({
+   }, []);
+ 
+   if (!editor) return null;
++
++  // BPT Code View. The source always shows stored references (bifrost-attachment:),
++  // never local previews, and is sanitized before it reaches the editor or onChange.
++  const storedHtml = () => serializedManagedImageHtml(editor.getHTML(), previewMap.current, transientPasteSources.current);
++  const openSource = async () => {
++    if (imageBusy) return;
++    purifier.current ??= (await import("dompurify")).default as unknown as HtmlPurifier;
++    const formatted = formatHtmlSource(storedHtml());
++    sourceEntry.current = formatted;
++    setSource(formatted);
++    setSourceNotice("");
++    setSourceMode(true);
++  };
++  const changeSource = (next: string) => {
++    setSource(next);
++    // Keep the form's value current so Save works without leaving Code View.
++    if (purifier.current) onChange(sanitizeSourceHtml(purifier.current, next));
++  };
++  const closeSource = () => {
++    setSourceMode(false);
++    if (source === sourceEntry.current || !purifier.current) return;
++    const clean = sanitizeSourceHtml(purifier.current, source);
++    suppressUpdate.current = true;
++    editor.commands.setContent(editorHtmlForManagedImages(clean, previewMap.current), { emitUpdate: false });
++    suppressUpdate.current = false;
++    const result = storedHtml();
++    onChange(result);
++    if (!sameMarkup(source, clean)) setSourceNotice("Unsafe markup was removed (scripts, event handlers, frames, unsafe links or styles).");
++    else if (!sameMarkup(clean, result)) setSourceNotice("Some markup isn't supported by the visual editor and was adjusted. Open Code view to review it.");
++  };
++
+   return (
+     <div className="rich-editor">
+       <span className="rich-editor-label" id="rich-editor-label">
+         {label}
+       </span>
+-      <Toolbar editor={editor} onImageUpload={onImageUpload} imageBusy={imageBusy} imageError={imageError} onInsertFile={(file) => { void insertImageFiles(editor.view, [file]); }} />
+-      <EditorContent editor={editor} aria-labelledby="rich-editor-label" />
++      <Toolbar editor={editor} onImageUpload={onImageUpload} imageBusy={imageBusy} imageError={imageError} onInsertFile={(file) => { void insertImageFiles(editor.view, [file]); }}
++        sourceMode={sourceMode} onToggleSource={() => { if (sourceMode) closeSource(); else void openSource(); }} />
++      {sourceMode && <HtmlSourceView value={source} onChange={changeSource} labelledBy="rich-editor-label" />}
++      <div hidden={sourceMode}><EditorContent editor={editor} aria-labelledby="rich-editor-label" /></div>
++      {sourceNotice && !sourceMode && <p className="rich-source-notice" role="status">{sourceNotice}</p>}
++      {/* BPT: warn before the server refuses an over-long save. */}
++      {contentLimitMessage(value.length) && <p className="rich-image-error" role="alert">{contentLimitMessage(value.length)}</p>}
+     </div>
+   );
+ }
+diff --git a/apps/bifrost-docs/src/lib/content-limits.test.ts b/apps/bifrost-docs/src/lib/content-limits.test.ts
+new file mode 100644
+index 0000000..2781e19
+--- /dev/null
++++ b/apps/bifrost-docs/src/lib/content-limits.test.ts
+@@ -0,0 +1,16 @@
++import { describe, expect, it } from "vitest";
++import { MAX_DOCUMENT_CONTENT_CHARS, contentLimitMessage } from "./content-limits";
++
++describe("content limits (BPT)", () => {
++  it("allows documents up to 500,000 characters", () => {
++    expect(MAX_DOCUMENT_CONTENT_CHARS).toBe(500_000);
++    expect(contentLimitMessage(320_000)).toBeNull();
++    expect(contentLimitMessage(500_000)).toBeNull();
++  });
++
++  it("explains how far over the limit a document is", () => {
++    expect(contentLimitMessage(512_345)).toBe(
++      "This document is 512,345 characters of HTML; the limit is 500,000. Shorten it or split it into linked documents before saving.",
++    );
++  });
++});
+diff --git a/apps/bifrost-docs/src/lib/content-limits.ts b/apps/bifrost-docs/src/lib/content-limits.ts
+new file mode 100644
+index 0000000..cb0b634
+--- /dev/null
++++ b/apps/bifrost-docs/src/lib/content-limits.ts
+@@ -0,0 +1,13 @@
++/**
++ * BPT: the largest document body the server accepts (functions/document_mutations.py and
++ * functions/authoring.py `_MAX_CONTENT_CHARS`; tests/test_bpt_content_limits.py keeps them
++ * equal). It matches Bifrost's knowledge API limit, so every saved document can be indexed.
++ */
++export const MAX_DOCUMENT_CONTENT_CHARS = 500_000;
++
++/** The editor's message when stored HTML is over the limit, or null when it fits. */
++export function contentLimitMessage(length: number, limit = MAX_DOCUMENT_CONTENT_CHARS): string | null {
++  if (length <= limit) return null;
++  return `This document is ${length.toLocaleString("en-US")} characters of HTML; the limit is ${limit.toLocaleString("en-US")}. `
++    + "Shorten it or split it into linked documents before saving.";
++}
+diff --git a/apps/bifrost-docs/src/lib/document-html.ts b/apps/bifrost-docs/src/lib/document-html.ts
+index 295bba3..dbf9d09 100644
+--- a/apps/bifrost-docs/src/lib/document-html.ts
++++ b/apps/bifrost-docs/src/lib/document-html.ts
+@@ -5,6 +5,8 @@
+  * reader's typography and dark mode. This runs on already-sanitized markup and
+  * only removes presentation; text, links, tables, images and structure stay.
+  */
++import { cleanInlineStyle } from "./html-fidelity";
++
+ export type ReaderHeading = { id: string; level: number; text: string };
+ 
+ const DROP_STYLE = /^(font|font-family|font-size|font-weight|font-style|line-height|color|letter-spacing|word-spacing|text-indent|margin.*|padding.*|mso-.*|-webkit-.*|tab-stops|text-autospace|background(-color)?|white-space|orphans|widows|text-decoration-color)$/i;
+@@ -74,12 +76,19 @@ function slug(text: string) {
+   return text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "section";
+ }
+ 
++/** BPT: keep authored inline styles (native documents), minus unsafe declarations. */
++function keepSafeStyle(element: HTMLElement) {
++  const style = cleanInlineStyle(element.getAttribute("style"));
++  if (style) element.setAttribute("style", style);
++  else element.removeAttribute("style");
++}
++
+ /** Clean `root` in place and return the headings it contains, with stable ids assigned. */
+-export function normalizeDocumentHtml(root: DocumentFragment | HTMLElement, title = ""): ReaderHeading[] {
++export function normalizeDocumentHtml(root: DocumentFragment | HTMLElement, title = "", options: { keepAuthoredStyles?: boolean } = {}): ReaderHeading[] {
+   const doc = root.ownerDocument ?? document;
+   root.querySelectorAll("font").forEach(unwrap);
+   root.querySelectorAll("o\\:p").forEach(unwrap);
+-  root.querySelectorAll<HTMLElement>("[style]").forEach(cleanStyle);
++  root.querySelectorAll<HTMLElement>("[style]").forEach(options.keepAuthoredStyles ? keepSafeStyle : cleanStyle);
+   root.querySelectorAll("[face],[size],[color]").forEach(element => { if (element.tagName !== "HR") { element.removeAttribute("face"); element.removeAttribute("size"); element.removeAttribute("color"); } });
+   root.querySelectorAll("[bgcolor]").forEach(element => { if (/^(#fff(fff)?|white)$/i.test(element.getAttribute("bgcolor") ?? "")) element.removeAttribute("bgcolor"); });
+   root.querySelectorAll("[class^='Mso'],[class*=' Mso']").forEach(element => element.removeAttribute("class"));
+diff --git a/apps/bifrost-docs/src/lib/html-fidelity.ts b/apps/bifrost-docs/src/lib/html-fidelity.ts
+new file mode 100644
+index 0000000..f85aa9e
+--- /dev/null
++++ b/apps/bifrost-docs/src/lib/html-fidelity.ts
+@@ -0,0 +1,128 @@
++/**
++ * BPT: keep authored inline styles through the TipTap schema.
++ *
++ * TipTap keeps only the attributes each node or mark declares, so `style` on
++ * paragraphs, headings, tables, cells and code blocks, and every `<div>`, is
++ * dropped when HTML is loaded. Halo-style knowledge articles depend on those
++ * styles (banner blocks, styled metadata tables, status pills, dark code
++ * blocks). These extensions declare `style` where articles use it, add a
++ * styled `<div>` container, and stop block backgrounds from being re-read as
++ * text highlights. Every kept style passes `cleanInlineStyle` first.
++ */
++import { Extension, Mark, Node } from "@tiptap/core";
++import { Plugin, PluginKey } from "@tiptap/pm/state";
++
++/**
++ * Paste keeps upstream's behaviour: Word and web typography is not stored, and
++ * Word highlights still become highlight marks. Authored styles enter through
++ * Code View or stored content only. ProseMirror parses clipboard HTML
++ * synchronously right after `transformPastedHTML` (including upstream's mixed
++ * image paste, which inserts within the same paste event), so a flag cleared on
++ * the next microtask scopes exactly that parse.
++ */
++let parsingPaste = false;
++function beginPasteParse() {
++  parsingPaste = true;
++  queueMicrotask(() => { parsingPaste = false; });
++}
++
++const PasteKeepsUpstreamBehaviour = Extension.create({
++  name: "bptPasteKeepsUpstreamBehaviour",
++  addProseMirrorPlugins() {
++    return [new Plugin({ key: new PluginKey("bptPasteKeepsUpstreamBehaviour"), props: { transformPastedHTML: (html) => { beginPasteParse(); return html; } } })];
++  },
++});
++
++/** Declarations removed from authored styles: network fetches, script-like CSS, and content escaping its column. */
++const UNSAFE_DECLARATION = /url\s*\(|src\s*\(|element\s*\(|expression\s*\(|javascript:|vbscript:|-moz-binding|behavior\s*:|@import|image-set\s*\(/i;
++/** CSS resolves escapes (`\66ixed`, `\75rl(`) and comments (`/**\/fixed`) before applying a value, so text checks cannot see through them. */
++const OBFUSCATION = /\\|\/\*|\*\//;
++const UNSAFE_POSITION = /^(fixed|absolute|sticky)$/i;
++
++/**
++ * Return `style` with unsafe declarations removed, normalized to `prop: value; …`.
++ * Drops `url(...)` and other resource functions (tracking or exfiltration
++ * requests), legacy script hooks, `position: fixed|absolute|sticky` (content
++ * overlaying the app), and any declaration using CSS escapes or comments, which
++ * could hide those. Values that contain `;` inside quotes are rare in articles
++ * and are treated as separators.
++ */
++export function cleanInlineStyle(style: string | null | undefined, dropProperties: readonly string[] = []): string {
++  if (!style) return "";
++  const drop = new Set(dropProperties.map((property) => property.toLowerCase()));
++  const kept: string[] = [];
++  for (const part of style.split(";")) {
++    const colon = part.indexOf(":");
++    if (colon < 1) continue;
++    const property = part.slice(0, colon).trim().toLowerCase();
++    const value = part.slice(colon + 1).trim();
++    if (!/^-?[a-z][a-z0-9-]*$/.test(property) || !value) continue;
++    if (drop.has(property)) continue;
++    if (OBFUSCATION.test(value) || UNSAFE_DECLARATION.test(value) || UNSAFE_DECLARATION.test(property)) continue;
++    if (property === "position" && UNSAFE_POSITION.test(value.replace(/\s*!important\s*$/i, ""))) continue;
++    kept.push(`${property}: ${value}`);
++  }
++  return kept.join("; ");
++}
++
++/** Node types whose `style` attribute is kept. Unknown names are ignored by TipTap. */
++export const STYLED_NODE_TYPES = [
++  "paragraph", "heading", "blockquote", "bulletList", "orderedList", "listItem", "taskList", "taskItem",
++  "codeBlock", "horizontalRule", "table", "tableRow", "tableCell", "tableHeader", "image", "callout",
++] as const;
++
++const styleAttribute = (dropProperties: readonly string[] = []) => ({
++  default: null as string | null,
++  parseHTML: (element: HTMLElement) => (parsingPaste ? null : cleanInlineStyle(element.getAttribute("style"), dropProperties) || null),
++  renderHTML: (attributes: Record<string, unknown>) =>
++    typeof attributes.style === "string" && attributes.style ? { style: attributes.style } : {},
++});
++
++const StyleAttributes = Extension.create({
++  name: "bptStyleAttributes",
++  addGlobalAttributes() {
++    return [
++      { types: [...STYLED_NODE_TYPES], attributes: { style: styleAttribute() } },
++      // Inline spans: the Color extension already owns `color` on textStyle, so it
++      // is left out here to keep one source of truth and a stable round trip.
++      { types: ["textStyle"], attributes: { style: styleAttribute(["color"]) } },
++    ];
++  },
++});
++
++/** A `<div style>` container, e.g. a banner or footer block. Plain divs still unwrap as before. */
++export const StyledBlock = Node.create({
++  name: "styledBlock",
++  group: "block",
++  content: "block+",
++  defining: true,
++  addAttributes() {
++    return { style: styleAttribute() };
++  },
++  parseHTML() {
++    return [{ tag: "div[style]", getAttrs: (element) => (!parsingPaste && cleanInlineStyle((element as HTMLElement).getAttribute("style")) ? {} : false) }];
++  },
++  renderHTML({ HTMLAttributes }) {
++    return ["div", HTMLAttributes, 0];
++  },
++});
++
++/**
++ * Upstream's Word paste support turns any `background-color` into a highlight
++ * mark. With block styles kept, a banner or cell background would then also
++ * paint every text run. This rule claims the style first and adds nothing, so
++ * the background stays on the element that declared it. `<mark>` highlights
++ * made in the editor are unaffected (they parse by tag).
++ */
++const BackgroundStaysOnElement = Mark.create({
++  name: "bptBackgroundStaysOnElement",
++  parseHTML() {
++    // While pasting, step aside so upstream's Word highlight rule applies as before.
++    return [{ style: "background-color", priority: 100, clearMark: () => false, getAttrs: () => (parsingPaste ? false : null) }];
++  },
++  renderHTML() {
++    return ["span", 0];
++  },
++});
++
++export const htmlFidelityExtensions = [StyleAttributes, StyledBlock, BackgroundStaysOnElement, PasteKeepsUpstreamBehaviour];
+diff --git a/apps/bifrost-docs/src/lib/html-mermaid.ts b/apps/bifrost-docs/src/lib/html-mermaid.ts
+new file mode 100644
+index 0000000..684e14d
+--- /dev/null
++++ b/apps/bifrost-docs/src/lib/html-mermaid.ts
+@@ -0,0 +1,43 @@
++/**
++ * BPT: render Mermaid code blocks (`<pre><code class="language-mermaid">`) in
++ * stored HTML as diagrams, with the same settings as the plain-text reader
++ * (components/RichContent.tsx MermaidDiagram): strict security level and a
++ * DOMPurify SVG profile without scripts or foreignObject. A block that fails
++ * to render keeps showing its source. Returns a cleanup function.
++ */
++let sequence = 0;
++
++export function renderMermaidBlocks(root: HTMLElement): () => void {
++  const blocks = Array.from(root.querySelectorAll<HTMLElement>("pre > code.language-mermaid"));
++  if (!blocks.length) return () => {};
++  let active = true;
++  Promise.all([import("mermaid"), import("dompurify")]).then(async ([mermaidModule, purifierModule]) => {
++    const renderer = mermaidModule.default;
++    // Same settings as upstream's MermaidDiagram. Known issue (both renderers, headless
++    // Edge, mermaid 12.1.0): node labels can render empty after sanitizing; see proposal.
++    renderer.initialize({ startOnLoad: false, securityLevel: "strict" });
++    for (const code of blocks) {
++      if (!active) return;
++      const pre = code.parentElement;
++      if (!pre?.isConnected) continue;
++      try {
++        const { svg } = await renderer.render(`bifrost-docs-html-${++sequence}`, code.textContent ?? "");
++        const clean = purifierModule.default.sanitize(svg, {
++          USE_PROFILES: { svg: true, svgFilters: true },
++          FORBID_TAGS: ["script", "foreignObject"],
++          RETURN_TRUSTED_TYPE: false,
++        }) as unknown as string;
++        if (!active || !clean.includes("<svg")) continue;
++        const diagram = document.createElement("div");
++        diagram.className = "mermaid-diagram";
++        diagram.setAttribute("role", "img");
++        diagram.setAttribute("aria-label", "Mermaid diagram");
++        diagram.innerHTML = clean;
++        pre.replaceWith(diagram);
++      } catch {
++        // Leave the source in place; it remains readable.
++      }
++    }
++  }).catch(() => { /* Mermaid unavailable: the source stays visible. */ });
++  return () => { active = false; };
++}
+diff --git a/apps/bifrost-docs/src/lib/html-source.test.ts b/apps/bifrost-docs/src/lib/html-source.test.ts
+new file mode 100644
+index 0000000..6e8c154
+--- /dev/null
++++ b/apps/bifrost-docs/src/lib/html-source.test.ts
+@@ -0,0 +1,94 @@
++import { describe, expect, it } from "vitest";
++import DOMPurify from "dompurify";
++import { cleanInlineStyle } from "./html-fidelity";
++import { formatHtmlSource, plainTextToHtml, sameMarkup, sanitizeSourceHtml } from "./html-source";
++
++describe("cleanInlineStyle", () => {
++  it("keeps ordinary declarations and normalizes their form", () => {
++    expect(cleanInlineStyle("BACKGROUND:#1f3a5f;padding : 18px 24px;;color:#fff")).toBe("background: #1f3a5f; padding: 18px 24px; color: #fff");
++  });
++
++  it("drops declarations that fetch, script, or overlay the app", () => {
++    const style = [
++      "background-image:url(https://tracker.example/p.gif)", "width:expression(alert(1))", "color:red",
++      "behavior:url(x.htc)", "-moz-binding:url(x.xml#x)", "position:fixed", "position: absolute !important",
++      "position:sticky", "position:relative", "background:image-set('x.png' 1x)",
++    ].join(";");
++    expect(cleanInlineStyle(style)).toBe("color: red; position: relative");
++  });
++
++  it("drops declarations hidden with CSS escapes or comments, and other resource functions", () => {
++    const style = [
++      "position:\\66ixed", "background:\\75rl(https://t.example/x)", "background:u\\rl(x)", "position:/**/fixed",
++      "background-image:src(https://t.example/x)", "background:-moz-element(#x)", "p\\osition:fixed", "padding:4px",
++    ].join(";");
++    expect(cleanInlineStyle(style)).toBe("padding: 4px");
++  });
++
++  it("can leave out properties another extension owns", () => {
++    expect(cleanInlineStyle("color:#1e6b3c;background:#e3f4ea", ["color"])).toBe("background: #e3f4ea");
++  });
++});
++
++describe("sanitizeSourceHtml", () => {
++  const sanitize = (html: string) => sanitizeSourceHtml(DOMPurify, html);
++
++  it("removes scripts, handlers, frames and unsafe links", () => {
++    const clean = sanitize('<p>ok</p><script>alert(1)</script><img src="x.png" onerror="alert(1)"><a href="javascript:alert(1)">x</a><iframe src="https://evil.example"></iframe><style>p{}</style>');
++    expect(clean).toContain("<p>ok</p>");
++    expect(clean).not.toMatch(/script|onerror|javascript:|iframe|<style/i);
++  });
++
++  it("filters unsafe declarations inside style attributes", () => {
++    const clean = sanitize('<div style="background:url(https://tracker.example/x.gif);position:fixed;top:0;padding:4px"><p>x</p></div>');
++    expect(clean).toContain('style="top: 0; padding: 4px"');
++  });
++
++  it("keeps managed image references and staged images", () => {
++    expect(sanitize('<img src="bifrost-attachment:att-1" alt="Step 1">')).toContain('src="bifrost-attachment:att-1"');
++    expect(sanitize('<img src="bifrost-pending:abc" alt="Staged">')).toContain('src="bifrost-pending:abc"');
++  });
++});
++
++describe("formatHtmlSource", () => {
++  it("puts blocks on their own indented lines and leaves inline runs and pre untouched", () => {
++    const html = '<div style="padding:4px"><h2>Title</h2><p>Text with <strong>bold</strong> and <a href="https://x.example">a link</a>.</p></div><pre><code>line 1\n  line 2</code></pre>';
++    expect(formatHtmlSource(html)).toBe([
++      '<div style="padding:4px">',
++      "  <h2>Title</h2>",
++      '  <p>Text with <strong>bold</strong> and <a href="https://x.example">a link</a>.</p>',
++      "</div>",
++      "<pre><code>line 1\n  line 2</code></pre>",
++    ].join("\n"));
++  });
++
++  it("indents table structure", () => {
++    const formatted = formatHtmlSource("<table><tbody><tr><td><p>A</p></td></tr></tbody></table>");
++    expect(formatted.split("\n")).toEqual(["<table>", "  <tbody>", "    <tr>", "      <td>", "        <p>A</p>", "      </td>", "    </tr>", "  </tbody>", "</table>"]);
++  });
++
++  it("reads back as the same markup", () => {
++    const html = '<div style="background:#1f3a5f"><p>x&nbsp;y</p></div><ul><li><p>one</p></li></ul><hr><p>a &lt;tag&gt;</p>';
++    expect(sameMarkup(formatHtmlSource(html), html)).toBe(true);
++  });
++});
++
++describe("sameMarkup", () => {
++  it("ignores what the editor always adds", () => {
++    const typed = '<table style="width:100%"><tbody><tr><td style="color:#1e6b3c">A</td></tr></tbody></table><p><a href="https://x.example">x</a></p>';
++    const editor = '<table style="width: 100%; min-width: 25px"><colgroup><col style="min-width: 25px"></colgroup><tbody><tr><td style="color: rgb(30, 107, 60)"><p>A</p></td></tr></tbody></table><p><a target="_blank" rel="noopener" href="https://x.example">x</a></p><p></p>';
++    expect(sameMarkup(typed, editor)).toBe(true);
++  });
++
++  it("notices dropped attributes and elements", () => {
++    expect(sameMarkup('<p class="lead">x</p>', "<p>x</p>")).toBe(false);
++    expect(sameMarkup("<p>x</p><p>y</p>", "<p>x</p>")).toBe(false);
++  });
++});
++
++describe("plainTextToHtml", () => {
++  it("keeps paragraphs, line breaks and Mermaid fences", () => {
++    const text = "Intro line\nsecond line\n\n```mermaid\ngraph TD;\n  A-->B\n```\nAfter <b>";
++    expect(plainTextToHtml(text)).toBe('<p>Intro line<br>second line</p><pre><code class="language-mermaid">graph TD;\n  A--&gt;B</code></pre><p>After &lt;b&gt;</p>');
++  });
++});
+diff --git a/apps/bifrost-docs/src/lib/html-source.ts b/apps/bifrost-docs/src/lib/html-source.ts
+new file mode 100644
+index 0000000..1ae2146
+--- /dev/null
++++ b/apps/bifrost-docs/src/lib/html-source.ts
+@@ -0,0 +1,155 @@
++/**
++ * BPT: helpers for the editor's Code View (rendered ⇄ HTML source), modelled
++ * on the HaloPSA knowledge-base editor: formatted source in a plain text area,
++ * sanitized before it reaches the editor or the saved document.
++ */
++import { cleanInlineStyle } from "./html-fidelity";
++import { splitDocumentContent } from "./document-content";
++
++/** Same element and URI policy as the reader (components/RichContent.tsx), plus staged images. */
++export const SOURCE_FORBID_TAGS = ["script", "style", "iframe", "object", "embed", "form", "link", "meta", "base"];
++export const SOURCE_ALLOWED_URI = /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|bifrost-attachment|bifrost-pending):|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i;
++
++export type HtmlPurifier = { sanitize: (html: string, config: Record<string, unknown>) => unknown };
++
++const BLOCK_TAGS = new Set([
++  "address", "article", "aside", "blockquote", "caption", "col", "colgroup", "dd", "details", "div", "dl", "dt",
++  "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol",
++  "p", "pre", "section", "summary", "tbody", "td", "tfoot", "th", "thead", "tr", "ul", "table",
++]);
++const VOID_TAGS = new Set(["br", "col", "hr", "img", "wbr"]);
++
++function isBlock(node: ChildNode): node is Element {
++  return node.nodeType === 1 && BLOCK_TAGS.has((node as Element).tagName.toLowerCase());
++}
++
++function openTag(element: Element) {
++  const shallow = element.cloneNode(false) as Element;
++  const html = shallow.outerHTML;
++  const close = html.lastIndexOf("</");
++  return close > 0 ? html.slice(0, close) : html;
++}
++
++/**
++ * Indent block elements, one per line; inline runs and `<pre>` stay exactly as
++ * written. Only whitespace between block elements changes, which the editor
++ * ignores when it reads the source back.
++ */
++export function formatHtmlSource(html: string, indentUnit = "  "): string {
++  const template = document.createElement("template");
++  template.innerHTML = html;
++  const lines: string[] = [];
++  const walk = (parent: ParentNode, depth: number) => {
++    const indent = indentUnit.repeat(depth);
++    let inline = "";
++    const flush = () => {
++      const text = inline.trim();
++      if (text) lines.push(indent + text);
++      inline = "";
++    };
++    for (const child of Array.from(parent.childNodes)) {
++      if (!isBlock(child)) {
++        inline += child.nodeType === 1 ? (child as Element).outerHTML : child.nodeType === 3 ? escapeText(child.textContent ?? "") : "";
++        continue;
++      }
++      flush();
++      const tag = child.tagName.toLowerCase();
++      if (VOID_TAGS.has(tag)) { lines.push(indent + openTag(child)); continue; }
++      if (tag === "pre" || !Array.from(child.childNodes).some(isBlock)) { lines.push(indent + child.outerHTML); continue; }
++      lines.push(indent + openTag(child));
++      walk(child, depth + 1);
++      lines.push(`${indent}</${tag}>`);
++    }
++    flush();
++  };
++  walk(template.content, 0);
++  return lines.join("\n");
++}
++
++function escapeText(text: string) {
++  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/ /g, "&nbsp;");
++}
++
++/** Sanitize typed source with the reader's policy, then filter every inline style. */
++export function sanitizeSourceHtml(purifier: HtmlPurifier, html: string): string {
++  const clean = String(purifier.sanitize(html, {
++    FORBID_TAGS: SOURCE_FORBID_TAGS,
++    ALLOWED_URI_REGEXP: SOURCE_ALLOWED_URI,
++    RETURN_TRUSTED_TYPE: false,
++  }));
++  const template = document.createElement("template");
++  template.innerHTML = clean;
++  template.content.querySelectorAll<HTMLElement>("[style]").forEach((element) => {
++    const style = cleanInlineStyle(element.getAttribute("style"));
++    if (style) element.setAttribute("style", style);
++    else element.removeAttribute("style");
++  });
++  return template.innerHTML;
++}
++
++const TAG_ALIASES: Record<string, string> = { b: "strong", i: "em", strike: "s", del: "s" };
++const IGNORED_ATTRIBUTES = new Set(["target", "rel", "data-text-color", "data-color"]);
++
++function canonicalStyle(style: string) {
++  const probe = document.createElement("span");
++  probe.setAttribute("style", style);
++  const text = probe.style.cssText || style;
++  return text.split(";").map((part) => part.trim().replace(/\s*:\s*/, ": ")).filter(Boolean)
++    .filter((part) => !/^min-width:/i.test(part)).sort().join("; ");
++}
++
++function canonical(html: string): string {
++  const template = document.createElement("template");
++  template.innerHTML = html;
++  const root = template.content;
++  // Additions the editor always makes and that carry no authored meaning.
++  root.querySelectorAll("colgroup").forEach((element) => element.remove());
++  root.querySelectorAll("td > p:only-child, th > p:only-child, li > p:only-child").forEach((paragraph) => {
++    if (paragraph.attributes.length) return;
++    paragraph.replaceWith(...Array.from(paragraph.childNodes));
++  });
++  for (let last = root.lastElementChild; last && last.tagName === "P" && !last.attributes.length && !last.textContent?.trim() && !last.querySelector("img"); last = root.lastElementChild) last.remove();
++  const out: string[] = [];
++  const walk = (node: Node) => {
++    for (const child of Array.from(node.childNodes)) {
++      if (child.nodeType === 3) { out.push(escapeText(child.textContent ?? "")); continue; }
++      if (child.nodeType !== 1) continue;
++      const element = child as Element;
++      const tag = TAG_ALIASES[element.tagName.toLowerCase()] ?? element.tagName.toLowerCase();
++      const attributes = Array.from(element.attributes)
++        .filter((attribute) => !IGNORED_ATTRIBUTES.has(attribute.name))
++        .map((attribute) => [attribute.name, attribute.name === "style" ? canonicalStyle(attribute.value) : attribute.value] as const)
++        .filter(([name, value]) => !(name === "style" && !value))
++        .sort(([a], [b]) => a.localeCompare(b));
++      out.push(`<${tag}${attributes.map(([name, value]) => ` ${name}="${value}"`).join("")}>`);
++      walk(element);
++      if (!VOID_TAGS.has(tag)) out.push(`</${tag}>`);
++    }
++  };
++  walk(root);
++  return out.join("").replace(/\s+/g, " ").replace(/>\s+</g, "><").replace(/>\s+/g, ">").replace(/\s+</g, "<").trim();
++}
++
++/**
++ * True when two HTML strings differ only in whitespace, attribute order, style
++ * formatting, or additions the editor always makes (column groups, paragraph
++ * wrappers in cells and list items, a trailing empty paragraph, link targets).
++ */
++export function sameMarkup(a: string, b: string): boolean {
++  return canonical(a) === canonical(b);
++}
++
++/**
++ * Convert a legacy plain-text body to editor HTML: blank-line-separated
++ * paragraphs, single newlines as line breaks, and complete ```mermaid fences as
++ * Mermaid code blocks. Without this, the editor collapses the whole body into
++ * one paragraph and a diagram's source is lost on the next save.
++ */
++export function plainTextToHtml(text: string): string {
++  return splitDocumentContent(text).map((block) => {
++    if (block.kind === "mermaid") return `<pre><code class="language-mermaid">${escapeText(block.value)}</code></pre>`;
++    return block.value.split(/\r?\n[ \t]*\r?\n/).map((paragraph) => paragraph.replace(/^\r?\n+|\r?\n+$/g, ""))
++      .filter((paragraph) => paragraph.trim())
++      .map((paragraph) => `<p>${escapeText(paragraph).replace(/\r?\n/g, "<br>")}</p>`).join("");
++  }).join("");
++}
+diff --git a/functions/agent_tools.py b/functions/agent_tools.py
+index d60130e..0e25475 100644
+--- a/functions/agent_tools.py
++++ b/functions/agent_tools.py
+@@ -206,6 +206,14 @@ async def docs_agent_update_records(kind: str, changes: list[dict[str, Any]]) ->
+                 if "name" in values:
+                     arguments["title"] = values["name"]
+                 if "content" in values:
++                    # BPT: docs_agent_get_record gives the agent at most _MAX_CONTENT characters, so
++                    # replacing a longer document would silently cut it. Long documents are edited in the app.
++                    _, stored, _ = await _authorized_record("documents", record_id, write=True)
++                    if len(str(stored.get("content") or "")) > _MAX_CONTENT:
++                        raise UserError(
++                            f"This document is longer than the {_MAX_CONTENT:,} characters the agent can read, "
++                            "so its content can't be replaced here. Edit it in the Docs app."
++                        )
+                     arguments["content"] = values["content"]
+                 if "folder_id" in values:
+                     arguments["folder_id"] = values["folder_id"]
+diff --git a/functions/authoring.py b/functions/authoring.py
+index 31e9a2d..a249054 100644
+--- a/functions/authoring.py
++++ b/functions/authoring.py
+@@ -32,7 +32,7 @@ AUDIT_TABLE = "docs-audit-events"
+ SOURCE_SYSTEM = "bifrost"
+ _FOLDER_UNSET = "__bifrost_docs_folder_id_omitted__"
+ _MAX_TITLE_CHARS = 240
+-_MAX_CONTENT_CHARS = 30_000
++_MAX_CONTENT_CHARS = 500_000  # BPT: matches the app (src/lib/content-limits.ts) and the knowledge API limit
+ _MAX_SOURCE_REFS = 20
+ _MAX_TICKET_ID_CHARS = 200
+ _MAX_TICKET_URL_CHARS = 2_000
+diff --git a/functions/document_mutations.py b/functions/document_mutations.py
+index 2fcfc78..a5e3ff2 100644
+--- a/functions/document_mutations.py
++++ b/functions/document_mutations.py
+@@ -21,7 +21,7 @@ RELATIONSHIPS_TABLE = "docs-relationships"
+ AUDIT_TABLE = "docs-audit-events"
+ _FOLDER_UNSET = "__bifrost_docs_folder_id_omitted__"
+ _MAX_TITLE_CHARS = 240
+-_MAX_CONTENT_CHARS = 30_000
++_MAX_CONTENT_CHARS = 500_000  # BPT: matches the app (src/lib/content-limits.ts) and the knowledge API limit
+ _MAX_BULK_ARCHIVE_DOCUMENTS = 100
+ _NATIVE_SOURCE_SYSTEM = "bifrost"
+ _DOCUMENT_FILE_LOCATIONS = {
+diff --git a/modules/indexing_core.py b/modules/indexing_core.py
+index e781985..23be514 100644
+--- a/modules/indexing_core.py
++++ b/modules/indexing_core.py
+@@ -8,6 +8,7 @@ material rejects the entire row rather than attempting to redact it.
+ 
+ from __future__ import annotations
+ 
++import html
+ import re
+ from collections.abc import Mapping
+ from dataclasses import dataclass
+@@ -47,15 +48,68 @@ _SENSITIVE_KEY_FRAGMENTS = (
+     "token",
+     "totp",
+ )
++# Credential formats that are secret wherever they appear.
+ _SENSITIVE_CONTENT = re.compile(
+     r"(?:"
+-    r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
+-    r"|\b(?:api[ _-]?key|client[ _-]?secret|password|refresh[ _-]?token|"
+-    r"access[ _-]?token|totp(?:[ _-]?secret)?)\s*(?::|=|is)\s*\S{6,}"
++    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----"
+     r"|\b(?:authorization\s*:\s*bearer|bearer)\s+[A-Za-z0-9._~+/-]{12,}"
++    r"|\bAKIA[0-9A-Z]{16}\b"  # AWS access key ID
++    r"|\bgh[pousr]_[A-Za-z0-9]{36,}\b"  # GitHub tokens
++    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"  # Slack tokens
++    r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"  # JWT
++    r"|\bAccountKey=[A-Za-z0-9+/=]{40,}"  # Azure storage connection string
+     r")",
+     re.IGNORECASE,
+ )
++# A credential label followed by a value: "password: …", "api_key = …", "the password is …".
++# BPT: the value must look like a secret (see _looks_like_secret), so ordinary
++# documentation such as "The password is stored in Keeper" or "TOTP is required"
++# can be saved and indexed, while "Password: Welcome123" is still caught.
++_SECRET_LABEL = re.compile(
++    r"(?<![A-Za-z])(?:api[ _-]?key|client[ _-]?secret|password|refresh[ _-]?token|"
++    r"access[ _-]?token|totp(?:[ _-]?secret)?)\s*(?P<sep>:|=|\bis\b)\s*[\"'`]?(?P<value>[^\s\"'`<>]+)",
++    re.IGNORECASE,
++)
++_CMDLET = re.compile(r"[A-Z][A-Za-z]*-[A-Z][A-Za-z]+")
++_BLOCK_TAGS = re.compile(
++    r"</?(?:p|div|br|li|ul|ol|tr|td|th|table|thead|tbody|h[1-6]|pre|blockquote|aside|section|article|hr|figure|figcaption)\b[^>]*>",
++    re.IGNORECASE,
++)
++
++
++def html_to_text(value: Any) -> str:
++    """Plain-text projection of stored document HTML (plain text is returned trimmed).
++
++    Used for secret checks and for the knowledge index, so markup and inline
++    styles neither hide a value nor fill the embeddings.
++    """
++    text = str(value or "")
++    if not re.search(r"<[A-Za-z!/]", text):
++        return text.strip()
++    text = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
++    text = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", " ", text, flags=re.DOTALL | re.IGNORECASE)
++    text = _BLOCK_TAGS.sub("\n", text)
++    text = re.sub(r"<[^>]*>", " ", text)
++    text = html.unescape(text).replace(" ", " ")
++    text = re.sub(r"[ \t\r\f\v]+", " ", text)
++    text = re.sub(r" *\n *", "\n", text)
++    return re.sub(r"\n{3,}", "\n\n", text).strip()
++
++
++def _looks_like_secret(value: str, separator: str) -> bool:
++    candidate = value.rstrip(".,;:!?)]}")
++    if len(candidate) < 6:
++        return False
++    if candidate[0] in "$%{[(#@&*":
++        return False  # variables, placeholders, references
++    if _CMDLET.fullmatch(candidate) or re.match(r"https?://", candidate, re.IGNORECASE):
++        return False  # a PowerShell cmdlet or a location, not a value
++    has_digit = any(character.isdigit() for character in candidate)
++    has_symbol = any(not character.isalnum() for character in candidate)
++    if separator.casefold() == "is":
++        # Prose: "the password is stored in Keeper" must pass.
++        return has_digit or has_symbol or len(candidate) >= 20
++    return has_digit or has_symbol or len(candidate) >= 12
+ 
+ 
+ @dataclass(frozen=True)
+@@ -77,8 +131,11 @@ class IndexDecision:
+ 
+ 
+ def contains_secret_like_text(value: Any) -> bool:
+-    """Return whether plain text has a credential-shaped value."""
+-    return bool(_SENSITIVE_CONTENT.search(str(value or "")))
++    """Return whether text or document HTML has a credential-shaped value."""
++    text = html_to_text(value)
++    if _SENSITIVE_CONTENT.search(text):
++        return True
++    return any(_looks_like_secret(match["value"], match["sep"]) for match in _SECRET_LABEL.finditer(text))
+ 
+ 
+ def document_key(organization_id: str, document_id: str) -> str:
+@@ -183,7 +240,10 @@ def project_document(
+     if _contains_sensitive_data(data):
+         return IndexDecision(None, "sensitive_data")
+ 
+-    content = str(data.get("content") or "").strip()
++    # BPT: index the text, not the markup. Styled HTML is mostly CSS, and the
++    # projection is never longer than the stored content (capped at 500,000,
++    # the knowledge API's own limit).
++    content = html_to_text(data.get("content"))
+     if not content:
+         return IndexDecision(None, "missing_content")
+     title = str(data.get("name") or "Untitled document").strip() or "Untitled document"
+diff --git a/tests/test_bpt_content_limits.py b/tests/test_bpt_content_limits.py
+new file mode 100644
+index 0000000..a0815c3
+--- /dev/null
++++ b/tests/test_bpt_content_limits.py
+@@ -0,0 +1,154 @@
++"""BPT: content cap, narrowed secret-like detection, text projection for knowledge, agent write-back guard."""
++
++from __future__ import annotations
++
++import asyncio
++import re
++from pathlib import Path
++
++import pytest
++
++from functions import agent_tools, authoring, document_mutations
++from modules import docs_access
++from modules.indexing_core import contains_secret_like_text, html_to_text, project_document
++
++ROOT = Path(__file__).resolve().parent.parent
++
++
++def test_server_and_app_share_one_500000_character_cap() -> None:
++    limits = (ROOT / "apps" / "bifrost-docs" / "src" / "lib" / "content-limits.ts").read_text(encoding="utf-8")
++    app_limit = int(re.search(r"MAX_DOCUMENT_CONTENT_CHARS = ([\d_]+);", limits).group(1).replace("_", ""))
++    assert app_limit == 500_000
++    assert document_mutations._MAX_CONTENT_CHARS == app_limit
++    assert authoring._MAX_CONTENT_CHARS == app_limit
++
++
++def test_a_large_styled_article_fits_and_one_over_the_cap_is_refused() -> None:
++    cell = '<td style="border:1px solid #d9e2ec;padding:7px 12px;background:#f5f7fa">Applies to</td>'
++    article = "<table><tbody>" + "<tr>" + cell * 4 + "</tr>" * 1 + "</tbody></table>"
++    article = article * (320_000 // len(article))  # about the size of the largest Halo article
++    assert 300_000 < len(article) <= 500_000
++    assert document_mutations._require_text(article, "content", document_mutations._MAX_CONTENT_CHARS) == article
++    assert authoring._safe_text(article, "content", authoring._MAX_CONTENT_CHARS) == article
++    with pytest.raises(document_mutations.UserError, match="at most 500000"):
++        document_mutations._require_text("x" * 500_001, "content", document_mutations._MAX_CONTENT_CHARS)
++
++
++@pytest.mark.parametrize("text", [
++    "The password is stored in Keeper.",
++    "A password is required for the admin account.",
++    "API key is created in the portal",
++    "TOTP is required on sign-in",
++    "Set the client secret is rotated yearly",
++    "access token: expires after 60 minutes",
++    "<p>Password: <code>see Keeper</code></p>",
++    "<p><strong>Password:</strong> stored in the Keeper record <em>NPS RADIUS</em>.</p>",
++    "The password is at least 14 characters long.",
++    "Reset the user's password is done from the portal.",
++    "$password = Read-Host -AsSecureString",
++    "password = $env:SERVICE_PASSWORD",
++    "API key: https://portal.azure.com/#view/keys",
++    "Authorization: Bearer <token>",
++    "<td>Password</td><td>Stored in Keeper</td>",
++])
++def test_ordinary_it_documentation_is_not_secret_like(text: str) -> None:
++    assert contains_secret_like_text(text) is False
++
++
++@pytest.mark.parametrize("text", [
++    "Password: Welcome123",
++    "<p>Password: <code>Summer2024!</code></p>",
++    "The password is P@ssw0rd",
++    "password=hunter22",
++    'password = "correcthorsebattery"',
++    "api_key = abcdefghijklmnop",
++    "Password is must-not-index",
++    "TOTP secret: JBSWY3DPEHPK3PXP",
++    "client_secret: 8Q~aZ1bC2dE3fG4hI5jK6lM7nO8pQ9rS0tU",
++    "Authorization: Bearer abcdefghijklmnop",
++    "-----BEGIN OPENSSH PRIVATE KEY-----",
++    "Key AKIAIOSFODNN7EXAMPLE for the backup bucket",
++    "token ghp_" + "a" * 36,
++    "DefaultEndpointsProtocol=https;AccountName=x;AccountKey=" + "A" * 44 + "==",
++])
++def test_real_secrets_are_still_caught(text: str) -> None:
++    assert contains_secret_like_text(text) is True
++
++
++def test_native_draft_with_ordinary_password_wording_saves() -> None:
++    content = "<p>The password is stored in Keeper. A TOTP is required on sign-in.</p>"
++    assert authoring._safe_text(content, "content", authoring._MAX_CONTENT_CHARS) == content
++    with pytest.raises(authoring.UserError, match="secret-like"):
++        authoring._safe_text("<p>Password: Welcome123</p>", "content", authoring._MAX_CONTENT_CHARS)
++
++
++def test_html_to_text_drops_markup_and_styles_and_keeps_the_words() -> None:
++    html = ('<div style="background:#1f3a5f;padding:18px"><h2 style="color:#fff">Set up NPS</h2>'
++            '<p>Open <strong>NPS</strong> &amp; check&nbsp;policy.</p></div><style>p{margin:0}</style>'
++            '<table><tbody><tr><td style="padding:7px">Applies to</td><td>Windows 11</td></tr></tbody></table>')
++    text = html_to_text(html)
++    assert "style" not in text and "#1f3a5f" not in text and "margin" not in text
++    assert "Set up NPS" in text and "Open NPS & check policy." in text
++    assert "Applies to" in text and "Windows 11" in text
++    assert html_to_text("Plain text stays as written.  ") == "Plain text stays as written."
++
++
++def test_knowledge_entry_holds_the_text_projection() -> None:
++    decision = project_document(
++        {"organization_id": "org-a", "source_system": "bifrost", "status": "published", "source_id": "doc-1",
++         "name": "Styled", "restricted": False, "archived": False,
++         "content": '<div style="padding:18px;background:#1f3a5f"><p>Use the managed VPN client.</p></div>'},
++        organization_id="org-a", document_id="doc-1",
++    )
++    assert decision.entry is not None
++    assert decision.entry.content == "Use the managed VPN client."
++
++
++def test_image_only_document_is_not_indexed() -> None:
++    decision = project_document(
++        {"organization_id": "org-a", "source_system": "itglue", "source_id": "s-1", "name": "Diagram",
++         "restricted": False, "archived": False, "content": '<p><img src="bifrost-attachment:a1" alt=""></p>'},
++        organization_id="org-a", document_id="doc-1",
++    )
++    assert decision.entry is None and decision.reason == "missing_content"
++
++
++@pytest.fixture
++def agent(monkeypatch):
++    calls: list[tuple[str, dict]] = []
++    stored = {"doc-short": "<p>" + "x" * 1_000 + "</p>", "doc-long": "<p>" + "x" * 60_001 + "</p>"}
++
++    async def noop(*_args, **_kwargs):
++        return None
++
++    async def authorized(kind, record_id, *, write):
++        assert kind == "documents" and write is True
++        return record_id, {"organization_id": "org-a", "content": stored[record_id]}, "org-a"
++
++    async def update(record_id, **kwargs):
++        calls.append((record_id, kwargs))
++
++    monkeypatch.setattr(agent_tools, "_require_provider_staff", noop)
++    monkeypatch.setattr(docs_access, "require_editor", noop)
++    monkeypatch.setattr(agent_tools, "_authorized_record", authorized)
++    monkeypatch.setattr(agent_tools, "docs_update_document", update)
++    return calls
++
++
++def test_agent_cannot_replace_content_it_could_only_read_truncated(agent) -> None:
++    result = asyncio.run(agent_tools.docs_agent_update_records("documents", [
++        {"record_id": "doc-long", "values": {"content": "<p>shortened</p>"}},
++        {"record_id": "doc-short", "values": {"content": "<p>edited</p>"}},
++    ]))
++    assert result["updated"] == 1 and result["failed"] == 1
++    failed = next(item for item in result["results"] if item["status"] == "failed")
++    assert failed["record_id"] == "doc-long" and "Edit it in the Docs app" in failed["error"]
++    assert agent == [("doc-short", {"content": "<p>edited</p>"})]
++
++
++def test_agent_can_still_rename_a_long_document(agent) -> None:
++    result = asyncio.run(agent_tools.docs_agent_update_records("documents", [
++        {"record_id": "doc-long", "values": {"name": "Renamed"}},
++    ]))
++    assert result["updated"] == 1
++    assert agent == [("doc-long", {"title": "Renamed"})]
+-- 
+2.56.1.windows.2
+

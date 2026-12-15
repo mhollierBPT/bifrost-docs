@@ -12,9 +12,15 @@ import { sopFormatting } from "@/lib/sop-formatting";
 import StarterKit from "@tiptap/starter-kit";
 import { files } from "bifrost";
 import { tables } from "@/lib/data";
+import { htmlFidelityExtensions } from "@/lib/html-fidelity";
+import { formatHtmlSource, plainTextToHtml, sameMarkup, sanitizeSourceHtml, type HtmlPurifier } from "@/lib/html-source";
+import { looksLikeHtml } from "@/lib/document-content";
+import { contentLimitMessage } from "@/lib/content-limits";
+import { HtmlSourceView } from "./HtmlSourceView";
 import {
   Bold,
   Code,
+  CodeXml,
   Columns3,
   Heading1,
   Heading2,
@@ -58,7 +64,9 @@ function managedImageReferences(html: string) {
   return references;
 }
 
-function editorHtmlForManagedImages(html: string, previews: Map<string, string>) {
+function editorHtmlForManagedImages(source: string, previews: Map<string, string>) {
+  // BPT: plain-text bodies become paragraphs and Mermaid blocks instead of one collapsed paragraph.
+  const html = source && !looksLikeHtml(source) ? plainTextToHtml(source) : source;
   return html.replace(MANAGED_IMAGE_ATTRIBUTE, (_match, quote: string, reference: string) => {
     const preview = previews.get(reference) ?? imagePlaceholder(reference);
     previews.set(reference, preview);
@@ -141,7 +149,7 @@ function ToolButton({
   );
 }
 
-function Toolbar({ editor, onImageUpload, imageBusy, imageError, onInsertFile }: { editor: Editor; onImageUpload?: (file: File) => Promise<string>; imageBusy: boolean; imageError: string; onInsertFile: (file: File) => void }) {
+function Toolbar({ editor, onImageUpload, imageBusy, imageError, onInsertFile, sourceMode = false, onToggleSource }: { editor: Editor; onImageUpload?: (file: File) => Promise<string>; imageBusy: boolean; imageError: string; onInsertFile: (file: File) => void; sourceMode?: boolean; onToggleSource?: () => void }) {
   const toolbar = useRef<HTMLDivElement>(null);
   const [capacity, setCapacity] = useState(() => window.matchMedia?.("(max-width: 640px)").matches ? 5 : Infinity);
   function pickImage() {
@@ -217,8 +225,9 @@ function Toolbar({ editor, onImageUpload, imageBusy, imageError, onInsertFile }:
       const menu = (color?.offsetWidth || 80) + gap;
       // Full size includes group dividers. Reserve both menu triggers
       // when overflowing, including room for the slightly wider label.
-      const full = commandCount * slot + dividerCount * (9 + gap) + menu;
-      setCapacity(width >= full ? Infinity : Math.max(0, Math.floor((width - 2 * menu - 8) / slot)));
+      // BPT: one extra slot for the always-visible Code View toggle.
+      const full = (commandCount + 1) * slot + dividerCount * (9 + gap) + menu;
+      setCapacity(width >= full ? Infinity : Math.max(0, Math.floor((width - 2 * menu - slot - 8) / slot)));
     };
     const observer = new ResizeObserver(update);
     observer.observe(bar);
@@ -238,15 +247,15 @@ function Toolbar({ editor, onImageUpload, imageBusy, imageError, onInsertFile }:
     <div ref={toolbar} className="rich-toolbar" role="toolbar" aria-label="Formatting">
       {visible.map(command => <Fragment key={command.label}>
         {!compact && command.separatorBefore && <span className="rich-toolbar-separator" aria-hidden="true" />}
-        <ToolButton editor={editor} label={command.label} icon={command.icon} active={command.active} disabled={command.disabled} onRun={command.run} />
+        <ToolButton editor={editor} label={command.label} icon={command.icon} active={!sourceMode && command.active} disabled={sourceMode || command.disabled} onRun={command.run} />
       </Fragment>)}
-      <BfActionMenu label="Text color" triggerLabel="Color" items={[
+      <BfActionMenu disabled={sourceMode} label="Text color" triggerLabel="Color" items={[
         { label: "Default", value: "" }, { label: "Red", value: "#dc4646" },
         { label: "Blue", value: "#3478cf" }, { label: "Green", value: "#178455" },
         { label: "Purple", value: "#9654ce" }, { label: "Orange", value: "#bc6218" },
       ].map(item => ({ ...item, icon: <span aria-hidden="true" style={{ color: item.value || "inherit" }}>●</span> }))}
         onSelect={value => value ? editor.chain().focus().setColor(value).run() : editor.chain().focus().unsetColor().run()} />
-      {compact && <BfActionMenu label="More formatting" triggerLabel="More" items={advanced.map(command => ({ value: command.label, label: command.label, icon: <command.icon size={16} />, disabled: command.disabled, separatorBefore: command.separatorBefore }))}
+      {compact && <BfActionMenu disabled={sourceMode} label="More formatting" triggerLabel="More" items={advanced.map(command => ({ value: command.label, label: command.label, icon: <command.icon size={16} />, disabled: command.disabled, separatorBefore: command.separatorBefore }))}
         onSelect={value => {
           const command = advanced.find(item => item.label === value);
           if (!command) return;
@@ -254,6 +263,11 @@ function Toolbar({ editor, onImageUpload, imageBusy, imageError, onInsertFile }:
           if (value === "Insert image") command.run();
           else requestAnimationFrame(() => { if (!editor.isDestroyed) command.run(); });
         }} />}
+      {onToggleSource && <>
+        {!compact && <span className="rich-toolbar-separator" aria-hidden="true" />}
+        {/* BPT: Code View, as in the HaloPSA editor; the only active control while the source is shown. */}
+        <ToolButton editor={editor} label="Code view" icon={CodeXml} active={sourceMode} disabled={!sourceMode && imageBusy} onRun={onToggleSource} />
+      </>}
     </div>
     {videoError && <p className="rich-image-error" role="alert">{videoError}</p>}
     {imageError && <p className="rich-image-error" role="alert">{imageError}</p>}
@@ -289,6 +303,14 @@ export function RichEditor({
   const activeUploadCount = useRef(0);
   const [imageError, setImageError] = useState("");
   const [imageBusy, setImageBusy] = useState(false);
+  // BPT Code View: the source text, the text shown on entry (to skip no-op toggles), and a notice after leaving.
+  const [sourceMode, setSourceMode] = useState(false);
+  const [source, setSource] = useState("");
+  const [sourceNotice, setSourceNotice] = useState("");
+  const sourceEntry = useRef("");
+  const sourceModeRef = useRef(false);
+  const purifier = useRef<HtmlPurifier | null>(null);
+  sourceModeRef.current = sourceMode;
   useEffect(() => { onImageBusyChange?.(imageBusy); }, [imageBusy, onImageBusyChange]);
   uploadRef.current = onImageUpload;
   const beginImageUpload = () => {
@@ -390,6 +412,7 @@ export function RichEditor({
       extensions: [
         StarterKit.configure({ link: false, heading: { levels: [1, 2, 3, 4] } }),
         ...sopFormatting,
+        ...htmlFidelityExtensions,
         VideoEmbed,
         TiptapLink.configure({ openOnClick: false }),
         Image.configure({ inline: false }),
@@ -434,7 +457,8 @@ export function RichEditor({
       for (const reference of [...previewMap.current.keys()]) releasePreview(reference);
       previousOrganizationId.current = organizationId;
     }
-    if (serializedManagedImageHtml(editor.getHTML(), previewMap.current, transientPasteSources.current) !== value && !editor.isFocused) {
+    // BPT: while Code View is open the text area owns the content; it is applied when Code View closes.
+    if (!sourceModeRef.current && serializedManagedImageHtml(editor.getHTML(), previewMap.current, transientPasteSources.current) !== value && !editor.isFocused) {
       suppressUpdate.current = true;
       editor.commands.setContent(editorHtmlForManagedImages(value, previewMap.current), { emitUpdate: false });
       suppressUpdate.current = false;
@@ -521,13 +545,49 @@ export function RichEditor({
   }, []);
 
   if (!editor) return null;
+
+  // BPT Code View. The source always shows stored references (bifrost-attachment:),
+  // never local previews, and is sanitized before it reaches the editor or onChange.
+  const storedHtml = () => serializedManagedImageHtml(editor.getHTML(), previewMap.current, transientPasteSources.current);
+  const openSource = async () => {
+    if (imageBusy) return;
+    purifier.current ??= (await import("dompurify")).default as unknown as HtmlPurifier;
+    const formatted = formatHtmlSource(storedHtml());
+    sourceEntry.current = formatted;
+    setSource(formatted);
+    setSourceNotice("");
+    setSourceMode(true);
+  };
+  const changeSource = (next: string) => {
+    setSource(next);
+    // Keep the form's value current so Save works without leaving Code View.
+    if (purifier.current) onChange(sanitizeSourceHtml(purifier.current, next));
+  };
+  const closeSource = () => {
+    setSourceMode(false);
+    if (source === sourceEntry.current || !purifier.current) return;
+    const clean = sanitizeSourceHtml(purifier.current, source);
+    suppressUpdate.current = true;
+    editor.commands.setContent(editorHtmlForManagedImages(clean, previewMap.current), { emitUpdate: false });
+    suppressUpdate.current = false;
+    const result = storedHtml();
+    onChange(result);
+    if (!sameMarkup(source, clean)) setSourceNotice("Unsafe markup was removed (scripts, event handlers, frames, unsafe links or styles).");
+    else if (!sameMarkup(clean, result)) setSourceNotice("Some markup isn't supported by the visual editor and was adjusted. Open Code view to review it.");
+  };
+
   return (
     <div className="rich-editor">
       <span className="rich-editor-label" id="rich-editor-label">
         {label}
       </span>
-      <Toolbar editor={editor} onImageUpload={onImageUpload} imageBusy={imageBusy} imageError={imageError} onInsertFile={(file) => { void insertImageFiles(editor.view, [file]); }} />
-      <EditorContent editor={editor} aria-labelledby="rich-editor-label" />
+      <Toolbar editor={editor} onImageUpload={onImageUpload} imageBusy={imageBusy} imageError={imageError} onInsertFile={(file) => { void insertImageFiles(editor.view, [file]); }}
+        sourceMode={sourceMode} onToggleSource={() => { if (sourceMode) closeSource(); else void openSource(); }} />
+      {sourceMode && <HtmlSourceView value={source} onChange={changeSource} labelledBy="rich-editor-label" />}
+      <div hidden={sourceMode}><EditorContent editor={editor} aria-labelledby="rich-editor-label" /></div>
+      {sourceNotice && !sourceMode && <p className="rich-source-notice" role="status">{sourceNotice}</p>}
+      {/* BPT: warn before the server refuses an over-long save. */}
+      {contentLimitMessage(value.length) && <p className="rich-image-error" role="alert">{contentLimitMessage(value.length)}</p>}
     </div>
   );
 }

@@ -1,0 +1,2 @@
+# Patches must keep their exact bytes (LF); never convert line endings.
+*.patch -text

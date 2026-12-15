@@ -4,6 +4,7 @@ import { Loader2 } from "lucide-react";
 import { tables } from "@/lib/data";
 import { normalizeDocumentHtml, type ReaderHeading } from "@/lib/document-html";
 import { renderVideoEmbeds } from "@/lib/video-embed";
+import { renderMermaidBlocks } from "@/lib/html-mermaid";
 import { splitDocumentContent, type DocumentHeading } from "@/lib/document-content";
 
 /*
@@ -44,7 +45,7 @@ export function MermaidDiagram({ source }: { source: string }) {
 export function DocumentBody({ content }: { content: string }) {
   return <div className="document-body">{splitDocumentContent(content).map((block, index) => block.kind === "mermaid" ? <MermaidDiagram key={`${index}-${block.value}`} source={block.value} /> : <span key={`${index}-${block.value}`} className="document-text">{block.value}</span>)}</div>;
 }
-export function RichContent({ html, organizationId, title = "", onHeadings }: { html: string; headings?: DocumentHeading[]; organizationId: string; title?: string; onHeadings?: (headings: ReaderHeading[]) => void }) {
+export function RichContent({ html, organizationId, title = "", onHeadings, keepAuthoredStyles = false }: { html: string; headings?: DocumentHeading[]; organizationId: string; title?: string; onHeadings?: (headings: ReaderHeading[]) => void; keepAuthoredStyles?: boolean }) {
   const headingsCallback = useRef(onHeadings);
   headingsCallback.current = onHeadings;
   const [state, setState] = useState<{ clean: string; ready: boolean }>({ clean: "", ready: false });
@@ -80,12 +81,12 @@ export function RichContent({ html, organizationId, title = "", onHeadings }: { 
         table.replaceWith(scroller);
         scroller.append(table);
       });
-      const outline = normalizeDocumentHtml(template.content, title);
+      const outline = normalizeDocumentHtml(template.content, title, { keepAuthoredStyles });
       headingsCallback.current?.(outline);
       setState({ clean: template.innerHTML, ready: true });
     }).catch(() => { if (active) setState({ clean: "", ready: true }); });
     return () => { active = false; };
-  }, [html, title]);
+  }, [html, title, keepAuthoredStyles]);
   useEffect(() => {
     const root = ref.current;
     if (!root) return;
@@ -118,6 +119,8 @@ export function RichContent({ html, organizationId, title = "", onHeadings }: { 
       urls.forEach((url) => URL.revokeObjectURL(url));
     };
   }, [state.clean, organizationId]);
+  // BPT: Mermaid code blocks in HTML documents render as diagrams.
+  useEffect(() => (ref.current ? renderMermaidBlocks(ref.current) : undefined), [state.clean]);
   if (!state.ready) return <div className="route-state" role="status"><Loader2 className="spin" />Preparing document…</div>;
   if (!state.clean) return <p className="muted">Document content could not be prepared.</p>;
   return <div ref={ref} className="document-body rich-content" dangerouslySetInnerHTML={{ __html: state.clean }} />;

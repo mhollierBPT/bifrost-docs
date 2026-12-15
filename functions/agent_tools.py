@@ -206,6 +206,14 @@ async def docs_agent_update_records(kind: str, changes: list[dict[str, Any]]) ->
                 if "name" in values:
                     arguments["title"] = values["name"]
                 if "content" in values:
+                    # BPT: docs_agent_get_record gives the agent at most _MAX_CONTENT characters, so
+                    # replacing a longer document would silently cut it. Long documents are edited in the app.
+                    _, stored, _ = await _authorized_record("documents", record_id, write=True)
+                    if len(str(stored.get("content") or "")) > _MAX_CONTENT:
+                        raise UserError(
+                            f"This document is longer than the {_MAX_CONTENT:,} characters the agent can read, "
+                            "so its content can't be replaced here. Edit it in the Docs app."
+                        )
                     arguments["content"] = values["content"]
                 if "folder_id" in values:
                     arguments["folder_id"] = values["folder_id"]
